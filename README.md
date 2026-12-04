@@ -17,6 +17,13 @@ This is **NOT** a full SQL relational database system; it values compact code ov
 - Stored data is a byte array (no columns or objects)
 - Cascading storage: work in PSRAM, store on SD Card
 
+## Assumptions
+
+This is designed for microcontrollers with large flash memory (such as an SPI SD card) where
+writing is very slow, and reading is less slow.
+
+It also supports PSRAM caching of index data where both reading and writing are moderately fast.
+
 ## Design
 
 Each database consists of a cluster of 'files'.
