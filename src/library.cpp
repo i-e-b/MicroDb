@@ -1,7 +1,5 @@
 #include "library.h"
 
-#include <iostream>
-
-void hello() {
-    std::cout << "Hello, World!" << std::endl;
+std::string GTestExample::fooBar() {
+    return "Foo Bar!";
 }

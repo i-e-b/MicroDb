@@ -1,6 +1,16 @@
-#ifndef MICRODB_LIBRARY_H
-#define MICRODB_LIBRARY_H
+#include <iostream>
 
-void hello();
 
-#endif // MICRODB_LIBRARY_H
+#pragma once
+
+class GTestExample {
+
+private:
+
+
+protected:
+
+public:
+
+    std::string fooBar();
+};
