@@ -7,29 +7,29 @@
 // ReSharper disable CppParameterNeverUsed
 static void* fakeOpen(const char* filename) { return nullptr; }
 static void fakeClose(void** file) { }
-static int fakeRead(void* file, uint32_t position, char* buffer, int bufLength) { return -1; }
-static int fakeWrite(void* file, uint32_t position, char* buffer, int bufLength) { return -1; }
+static int32_t fakeRead(void* file, uint32_t position, uint8_t* buffer, int32_t bufLength) { return -1; }
+static int32_t fakeWrite(void* file, uint32_t position, const uint8_t* buffer, int32_t bufLength) { return -1; }
 // ReSharper restore CppParameterNeverUsed
 #pragma endregion "Fakes"
 
 TEST(InitialTests, Create_with_empty_config_fails) {
     auto session = mdb_createOrOpen("TEST", nullptr, nullptr);
-    EXPECT_EQ(nullptr, session);
+    GTEST_ASSERT_EQ(nullptr, session);
 }
 
 TEST(InitialTests, Invalid_configuration_fails) {
     auto session = mdb_configure(0, nullptr, nullptr, nullptr, nullptr);
-    EXPECT_EQ(nullptr, session);
+    GTEST_ASSERT_EQ(nullptr, session);
 }
 
 TEST(InitialTests, Invalid_storage_name_fails) {
     auto store = mdb_configure(2 GIGABYTES, fakeOpen, fakeClose, fakeRead, fakeWrite);
 
     auto session1 = mdb_createOrOpen(":no ", nullptr, store);
-    EXPECT_EQ(nullptr, session1);
+    GTEST_ASSERT_EQ(nullptr, session1);
 
     auto session2 = mdb_createOrOpen("\\/!!", nullptr, store);
-    EXPECT_EQ(nullptr, session2);
+    GTEST_ASSERT_EQ(nullptr, session2);
 }
 
 TEST(InitialTests, Can_open_a_new_session) {

@@ -14,14 +14,14 @@
  *
  * @remark Implementation is responsible for file paths
  */
-typedef void* (*mdb_OpenFile)(const char* filename);
+typedef void* (*mdb_OpenFile_t)(const char* filename);
 
 /** Close a file
  * @param file pointer to file type as returned by <c>mdb_OpenFile</c>
  *
  * @remark Implementation should set <c>*file = nullptr</c> after closing
  */
-typedef void (*mdb_CloseFile)(void** file);
+typedef void (*mdb_CloseFile_t)(void** file);
 
 /**
  * Read data from a file.
@@ -34,7 +34,7 @@ typedef void (*mdb_CloseFile)(void** file);
  *
  * @remark MicroDb will normally read a whole page at a time (32 bytes or 1024 bytes)
  */
-typedef int (*mdb_Read)(void* file, uint32_t position, char* buffer, int bufLength);
+typedef int32_t (*mdb_Read_t)(void* file, uint32_t position, uint8_t* buffer, int32_t bufLength);
 
 /**
  * Write data to a file. File <b>MUST</b> be flushed before returning.
@@ -47,6 +47,6 @@ typedef int (*mdb_Read)(void* file, uint32_t position, char* buffer, int bufLeng
  *
  * @remark MicroDb will often write single bytes, so you might want to have an optimised case for this.
  */
-typedef int (*mdb_Write)(void* file, uint32_t position, char* buffer, int bufLength);
+typedef int32_t (*mdb_Write_t)(void* file, uint32_t position, const uint8_t* buffer, int32_t bufLength);
 
 #endif //MICRODB_MDB_CONFIG_H

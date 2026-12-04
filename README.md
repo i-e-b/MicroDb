@@ -7,15 +7,16 @@ This is **NOT** a full SQL relational database system; it values compact code ov
 
 - Keys are `Type` (4 upper-case alphanumeric chars) + `Index` (UInt32)
     - e.g. `TAGS:1234`
+- Library is **NOT** thread-safe, and should be called by only one thread at a time.
 - Data is not lost with crash or power-loss at any point
 - Data corruption can be detected, might be recoverable
 - Interface only requires basic file/stream calls:
-    - Seek/rewind
+    - Open
+    - Close
     - Read
     - Write
-    - Flush
-- Stored data is a byte array (no columns or objects)
-- Cascading storage: work in PSRAM, store on SD Card
+- Stored data is a byte array (no columns or objects), optimised for data under 26 bytes
+- Cascading storage: index cache in PSRAM, store on SD Card
 
 ## Assumptions
 
@@ -24,7 +25,7 @@ writing is very slow, and reading is less slow.
 
 It also supports PSRAM caching of index data where both reading and writing are moderately fast.
 
-It is assumed that at least 3 files can be held open at once.
+It is assumed that at least 4 files can be held open at once.
 If not, the access functions must handle swapping open/close of files.
 
 The length of individual data items is limited to 64kb.
@@ -80,8 +81,13 @@ Bit map:
     [32:CRC32]
 ```
 
-The root item of each index is an implict `2'147'483'647` value.
-The B-tree widths are 2 + 4 + 8 + 16 + 32 + 64 &rarr; totalling 126 entries.
+The root item of each index is an implict half-way `2'147'483'647` (`0x7FffFFff`) value.
+The B-tree is 6 layers deep.
+The B-tree widths are 2 + 4 + 8 + 16 + 32 + 64 &rarr; totalling 126 entries (21× strides).
+
+##### Notes
+If we hit speed issues, we can switch the last layer to a set of `L1`/`L2` links.
+We could also add 1/4 and 3/4 implicit values to layer 2 to improve balance?
 
 ### FRE.UDB
 

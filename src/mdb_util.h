@@ -16,11 +16,14 @@
 
 */
 
+// NEW/FREE matching tests
+inline int32_t Debug_AllocationBalance = 0;
+
 /** Allocate a new structure, returning pointer */
-#define NEW(type) (static_cast<type *>(malloc(sizeof(type))));
+#define NEW(type) (Debug_AllocationBalance++, static_cast<type *>(malloc(sizeof(type))));
 
 /** Free a structure created with <c>NEW()</c>, and clear the pointer. Call as <c>FREE(&myPtr)</c> */
-#define FREE(hndl) if(hndl != nullptr){free(*hndl); *hndl = nullptr;}
+#define FREE(hndl) if(hndl != nullptr){Debug_AllocationBalance--; free(*hndl); *hndl = nullptr;}
 
 /** Test pointer for null value */
 #define null(ptr) (nullptr == ptr)

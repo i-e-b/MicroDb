@@ -28,8 +28,8 @@ typedef struct mdbSession_t mdbSession_t;
  */
 mdbConfig_t* mdb_configure(
     size_t sizeLimit,
-    mdb_OpenFile open, mdb_CloseFile close,
-    mdb_Read read, mdb_Write write
+    mdb_OpenFile_t open, mdb_CloseFile_t close,
+    mdb_Read_t read, mdb_Write_t write
 );
 
 /** Release configuration object as created by <c>mdb_configure()</c> */
@@ -63,15 +63,39 @@ bool mdb_exists(mdbSession_t* session, uint32_t key);
 /** Check index to see if the given key has data stored
  * @param session a valid MicroDb session (with Type name)
  * @param key a key to look up
+ * @param offset offset into document data to start reading
+ * @param buffer buffer to write document data into
+ * @param bufferSize maximum number of bytes to read
+ * @returns number of bytes read, or <c>-1</c> on error or document not found.
+ */
+size_t mdb_read(const mdbSession_t* session, uint32_t key, size_t offset, char* buffer, size_t bufferSize);
+
+/** Write a document, deleting any existing data
+ * @param session a valid MicroDb session (with Type name)
+ * @param key a key to write data for
+ * @param buffer buffer to read document data from
+ * @param size number of bytes to write into database
  * @returns <c>true</c> if the key is stored, <c>false</c> if not stored or if there is an error
  */
-bool mdb_read(mdbSession_t* session, uint32_t key, int offset, char* buffer, size_t bufferSize);
+bool mdb_overwrite(const mdbSession_t* session, uint32_t key, const char* buffer, size_t size);
 
-bool mdb_overwrite();
+/** Write a document, adding to any existing data
+ * @param session a valid MicroDb session (with Type name)
+ * @param key a key to write data for
+ * @param buffer buffer to read document data from
+ * @param size number of bytes to write into database
+ * @returns <c>true</c> if the key is stored, <c>false</c> if not stored or if there is an error
+ *
+ * @remark writing a document in a large number of small append calls wastes space in the database storage
+ */
+bool mdb_append(const mdbSession_t* session, uint32_t key, const char* buffer, size_t size);
 
-bool mdb_append();
-
-bool mdb_delete();
+/** Delete a key and its data, if present
+ * @param session a valid MicroDb session (with Type name)
+ * @param key a key to delete
+ * @returns <c>true</c> if the key is removed, <c>false</c> if not present or if there is an error
+ */
+bool mdb_delete(const mdbSession_t* session, uint32_t key);
 
 #pragma endregion "Querying"
 
