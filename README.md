@@ -24,6 +24,11 @@ writing is very slow, and reading is less slow.
 
 It also supports PSRAM caching of index data where both reading and writing are moderately fast.
 
+It is assumed that at least 3 files can be held open at once.
+If not, the access functions must handle swapping open/close of files.
+
+The length of individual data items is limited to 64kb.
+
 ## Design
 
 Each database consists of a cluster of 'files'.
@@ -33,16 +38,17 @@ In PSRAM, each file is a linked-list of large memory sectors, plus a table of fi
 All files are 8+3 named for compatibility with FAT filesystems.
 
 Each `Type` has 3 files:
-- `NAME_IDX.UDB`: (1024 byte pages, 256 links-per-page) Index nodes that map `Index` to a `PagePtr` in `_DOC.UDB`
-- `NAME_FRE.UDB`: (1024 byte pages) List of 'free' pages in `_DOC.UDB`
+- `NAME_IDX.UDB`: (1020 byte pages, 126 links-per-page) Index nodes that map `Index` to a `PagePtr` in `_DOC.UDB`
+- `NAME_FRE.UDB`: (1020 byte pages) List of 'free' pages in `_DOC.UDB`
 - `NAME_DOC.UDB`: (  32 byte pages) Set of document pages
+
+A valid database needs at least one page in each file, for a minimum of 2072 bytes.
+A reasonable minimum size for a database is 100kb
 
 All Files are a list of fixed size (1024 byte?) 'pages'; each file has a different layout for each page. `PagePtr` are **SInt32**. Negative page numbers are invalid, top byte should be 0x00 (Up to 16'777'215 pages possible, 511MB upper limit for data per `Type`).
 Links can be invalidated by writing `0xFF` to the MSB of any link.
 
 The first bytes of any all pages in `IDX.UDB` and `DOC.UDB` contain:
-- A `ValidPage` marker: 2 bytes`0xB01E`
-    - A page without this marker is invalid 
 - An `L1` and `L2` links to the next page as `PagePtr`s.
     - If `L1` is valid, it is used
     - if `L1` is invalid and `L2` is valid, `L2` is used
@@ -69,10 +75,13 @@ continue to the next until the index is found or all pages have been tried.
 
 Bit map:
 ```plain
-    [8:ValidPage][32:L1][32:L2]
-    [8088:Data (126 entry implicit B-tree of {32:`Index`, 32:`PagePtr`})]
+    [32:L1][32:L2]
+    [8064:Data (126 entry implicit B-tree of {32:`Index`, 32:`PagePtr`})]
     [32:CRC32]
 ```
+
+The root item of each index is an implict `2'147'483'647` value.
+The B-tree widths are 2 + 4 + 8 + 16 + 32 + 64 &rarr; totalling 126 entries.
 
 ### FRE.UDB
 
@@ -81,8 +90,8 @@ or has been replaced by newer versions. Reclaiming pages should be done last-val
 and the page slot updated with `-1` value.
 Bit map:
 ```plain
-    Head: [8:ValidPage][32:L1][32:L2]
-    Body: [8086:Data (Linear list of {32:`PagePtr`})]
+    Head: [32:L1][32:L2]
+    Body: [8064:Data (Linear list of 252*{32:`PagePtr`})]
     Foot: [32:CRC32]
 ```
 
@@ -92,11 +101,21 @@ Each page is a chunk of a document. `IDX.UDB` points to the **END** of a documen
 and the page links point to earlier parts of the document. When a page is reached
 where both `L1` and `L2` are invalid, this is the start of the document.
 
+The first page of a document has no `L1` or `L2` for better space efficiency for
+small documents. This is marked by having the top 3 bits of the length set.
+
 Document pages can be partially filled, and have a data length.
 
-Bit map:
+First page (27 bytes data, 5 bytes meta):
 ```plain
-    Head: [8:ValidPage][32:L1][32:L2]
-    Body: [16:Length][8086:Data]
+    Head: [8:Length | 0xE0]
+    Body: [208:Data(27 bytes)]
     Foot: [32:CRC32]
+```
+
+Following pages (19 bytes data, 13 bytes meta):
+```plain
+    Head: [8:Length & 0x1F]
+    Body: [152:Data(19 bytes)]
+    Foot: [32:L1][32:L2][32:CRC32]
 ```

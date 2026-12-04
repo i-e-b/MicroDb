@@ -2,15 +2,36 @@
 #ifndef MICRODB_MDB_UTIL_H
 #define MICRODB_MDB_UTIL_H
 
+#include <stdio.h>
+
 // //////////////////// //
 // SYSTEM CONFIGURATION //
 // //////////////////// //
 
+/** Write internal logs */
+#define LOG(...) { fprintf(stdout, "\n%s: ", __FUNCTION__); fprintf(stdout, __VA_ARGS__); fflush(stdout); }
+/* To disable logging, define as:
+
+#define LOG(...) { }
+
+*/
+
 /** Allocate a new structure, returning pointer */
 #define NEW(type) (static_cast<type *>(malloc(sizeof(type))));
-/** Free a structure created with <c>NEW</c>, and clear the pointer. Call as <c>FREE(&myPtr)</c> */
+
+/** Free a structure created with <c>NEW()</c>, and clear the pointer. Call as <c>FREE(&myPtr)</c> */
 #define FREE(hndl) if(hndl != nullptr){free(*hndl); *hndl = nullptr;}
+
+/** Test pointer for null value */
 #define null(ptr) (nullptr == ptr)
+
+/* For ESP32, `null()` can be replaced with a stronger version:
+
+static const void* const MIN_MEM_PTR = reinterpret_cast<void *>(0x3F00'0000);
+static const void* const MAX_MEM_PTR = reinterpret_cast<void *>(0x6FFF'FFFF);
+#define null(ptr) (((void*)(ptr) < MIN_MEM_PTR) || ((void*)(ptr) > MAX_MEM_PTR))
+
+*/
 
 // //////////////////// //
 // SIZE HELPERS         //

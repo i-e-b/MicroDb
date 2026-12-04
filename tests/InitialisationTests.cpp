@@ -1,29 +1,57 @@
+// ReSharper disable CppLocalVariableMayBeConst
 #include "gtest/gtest.h"
 #include "library.h"
 #include "mdb_util.h"
 
+#pragma region "Fakes"
+// ReSharper disable CppParameterNeverUsed
+static void* fakeOpen(const char* filename) { return nullptr; }
+static void fakeClose(void** file) { }
+static int fakeRead(void* file, uint32_t position, char* buffer, int bufLength) { return -1; }
+static int fakeWrite(void* file, uint32_t position, char* buffer, int bufLength) { return -1; }
+// ReSharper restore CppParameterNeverUsed
+#pragma endregion "Fakes"
 
 TEST(InitialTests, Create_with_empty_config_fails) {
-    auto session = mdb_createOrOpen("TEST", nullptr);
+    auto session = mdb_createOrOpen("TEST", nullptr, nullptr);
     EXPECT_EQ(nullptr, session);
 }
 
 TEST(InitialTests, Invalid_configuration_fails) {
-    auto session = mdb_configure(0, 0);
+    auto session = mdb_configure(0, nullptr, nullptr, nullptr, nullptr);
     EXPECT_EQ(nullptr, session);
 }
 
 TEST(InitialTests, Invalid_storage_name_fails) {
-    auto session1 = mdb_createOrOpen(":no ", nullptr);
+    auto store = mdb_configure(2 GIGABYTES, fakeOpen, fakeClose, fakeRead, fakeWrite);
+
+    auto session1 = mdb_createOrOpen(":no ", nullptr, store);
     EXPECT_EQ(nullptr, session1);
 
-    auto session2 = mdb_createOrOpen("\\/!!", nullptr);
+    auto session2 = mdb_createOrOpen("\\/!!", nullptr, store);
     EXPECT_EQ(nullptr, session2);
 }
 
 TEST(InitialTests, Can_open_a_new_session) {
-    auto config = mdb_configure(8 MEGABYTES, 4 GIGABYTES);
-    auto session = mdb_createOrOpen("TEST", config);
+    auto cache = mdb_configure(8 MEGABYTES, fakeOpen, fakeClose, fakeRead, fakeWrite);
+    auto store = mdb_configure(2 GIGABYTES, fakeOpen, fakeClose, fakeRead, fakeWrite);
+
+    auto session = mdb_createOrOpen("TEST", cache, store);
 
     EXPECT_NE(nullptr, session);
+
+    mdb_freeConfig(&cache);
+    mdb_freeConfig(&store);
+    mdb_freeSession(&session);
+}
+
+TEST(InitialTests, Cache_configuration_is_optional) {
+    auto store = mdb_configure(2 GIGABYTES, fakeOpen, fakeClose, fakeRead, fakeWrite);
+
+    auto session = mdb_createOrOpen("TEST", nullptr, store);
+
+    EXPECT_NE(nullptr, session);
+
+    mdb_freeConfig(&store);
+    mdb_freeSession(&session);
 }
