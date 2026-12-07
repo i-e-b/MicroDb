@@ -93,15 +93,19 @@ typedef struct mdbFreePage_t {
  * and the last page in a chain.
  */
 typedef struct mdbDataFirstPage_t {
+    static constexpr int32_t BodyBytes = 59;
+
     uint8_t LengthHeader; //!< Length of data ON THIS PAGE, with <c>FirstPageMarker</c>
-    uint8_t Body[59]; //!< Data stored in page
+    uint8_t Body[BodyBytes]; //!< Data stored in page
     Crc32_t CRC32; //!< checksum of entire page
 } mdbDataFirstPage_t;
 
 /** Structure for the link pages in a multi-page document */
 typedef struct mdbDataLinkPage_t {
+    static constexpr int32_t BodyBytes = 51;
+
     uint8_t LengthHeader; //!< Length of data ON THIS PAGE, with <c>FirstPageMarker</c>
-    uint8_t Body[51]; //!< Data stored in page
+    uint8_t Body[BodyBytes]; //!< Data stored in page
     mdbLinkPair_t PreviousData; //!< Link to 'next' page, which is data earlier in the document
     Crc32_t CRC32; //!< checksum of entire page
 } mdbDataLinkPage_t;
@@ -436,15 +440,27 @@ static bool tryWakeIndex(mdbSession_t* session) {
     return true;
 }
 
-/** Search a single b-tree page for a key
+
+/** Internal to <c>searchIndexForKey()</c>
+ * Search a single b-tree page for a key, and return the link to data
  * @param page page data
  * @param key key to find
- * @param data_page if key is found, the page pointer into data file is written here
- * @param next_page if key is not found, the next index page is written here (may be invalid link)
- * @returns <c>true</c> if key is found
+ * @param findEmpty if <c>true</c>, return the first unused slot found in the search
+ * @param foundIndexPage [Optional] page pointer to index file for the found item, or the page pointer for the next page to try
+ * @param bTreeIndex [Optional] Index of b-tree data where the key was found
+ * @param foundDataPage [Optional] page pointer to data file for the found key
+ * @returns <c>true</c> if key or slot is found. If <c>false</c>, <c>foundIndexPage</c> may point to the next index page to search.
  */
-static bool searchBtree(mdbIndexPage_t* page, uint32_t key, uint32_t* data_page, uint32_t* next_page) {
-    if (!null(next_page)) *next_page = InvalidLinkMarker; // Set dead link until we find something
+static bool searchIndexPageForKeyInternal(
+    mdbIndexPage_t* page,
+    const uint32_t key, const bool findEmpty,
+    PagePointer_t* foundIndexPage, int32_t* bTreeIndex, PagePointer_t* foundDataPage
+) {
+
+    if (!null(foundIndexPage)) *foundIndexPage = InvalidLinkMarker; // Set dead link until we find something
+    if (!null(foundDataPage)) *foundDataPage = InvalidLinkMarker; // Set dead link until we find something
+    if (!null(bTreeIndex)) *bTreeIndex = -1; // set invalid until we find something
+
     if (null(page)) return false;
 
     int32_t currentIndex = 0;
@@ -456,10 +472,17 @@ static bool searchBtree(mdbIndexPage_t* page, uint32_t key, uint32_t* data_page,
         const auto [Key, Links] = page->Data[currentIndex];
 
         if (Key == key) {
-            if (tryFollowLink(&Links, data_page)) return true;
+            if (tryFollowLink(&Links, foundDataPage)) return true; // Slot points at data
+            if (findEmpty) return true; // We are looking for empty slots too
             return false; // link exists, but points to deleted item
         }
 
+        // If slot is empty, and we want an empty slot, return it.
+        if (findEmpty) {
+            if (!tryFollowLink(&Links, foundDataPage)) return true;
+        }
+
+        // Move on to next slot
         int32_t nextIndex;
         if (key < Key) { // Follow 'left' branch
             nextIndex = (2 * currentIndex) + 1;
@@ -467,28 +490,37 @@ static bool searchBtree(mdbIndexPage_t* page, uint32_t key, uint32_t* data_page,
             nextIndex = 2 * (currentIndex + 1);
         }
 
+        // If we would walk off
         if (nextIndex > 61) break;
         currentIndex = nextIndex;
     }
 
-    // Not found in this page.
+    // Not found in this page, try to find the next page to test
     let nextLink = page->Links[currentIndex - 30]; // 0..31
+    tryFollowLink(&nextLink, foundIndexPage);
 
-    tryFollowLink(&nextLink, next_page);
-
-    // Does not exist
+    // Key not found on this page
     return false;
 }
 
-/** Inner workings of <c>tryFindKey()</c>
+/** Internal to <c>searchIndexForKey()</c>
+ * Try to find the page and position in the index that matches a given key
  * @param session active DB session
  * @param file index file to search
  * @param page working memory (must be allocated)
  * @param key key to find
- * @param page_pointer [Optional] data page is written to this if found
- * @returns <c>true</c> if key is found
- */
-static bool tryFindKeyInternal(const mdbSession_t* session, void* file, mdbIndexPage_t* page, const uint32_t key, PagePointer_t* page_pointer) {
+ * @param findEmpty if <c>true</c>, return the first unused slot found in the search
+ * @param foundIndexPage [Optional] page pointer to index file for the found item
+ * @param bTreeIndex [Optional] Index of b-tree data where the key was found
+ * @param foundDataPage [Optional] page pointer to data file for the found key
+ * @returns <c>true</c> if key or slot is found, <c>false</c> otherwise
+ * */
+static bool searchIndexForKeyInternal(
+    const mdbSession_t* session, void* file, mdbIndexPage_t* page,
+    const uint32_t key, const bool findEmpty,
+    PagePointer_t* foundIndexPage, int32_t* bTreeIndex, PagePointer_t* foundDataPage
+) {
+    // Start at root page
     PagePointer_t nextPage = PageZero;
     PagePointer_t currentPage = PageZero;
     PagePointer_t dataPage = InvalidLinkMarker;
@@ -496,6 +528,7 @@ static bool tryFindKeyInternal(const mdbSession_t* session, void* file, mdbIndex
     while (isValidPointer(currentPage)) {
         constexpr uint32_t bufLength = sizeof(mdbIndexPage_t);
 
+        // Read the page we're pointing at
         let position = currentPage * sizeof(mdbIndexPage_t);
         let read = session->store->read(file, position, reinterpret_cast<uint8_t *>(page), bufLength);
         if (read < bufLength) {
@@ -503,20 +536,22 @@ static bool tryFindKeyInternal(const mdbSession_t* session, void* file, mdbIndex
             return false;
         }
 
+        // Error if page is corrupt
         if (!isIndexPageValid(page)) {
             LOG("Found corrupt page at position %llx.", position)
             return false;
         }
 
-        // Read through the B-tree
-        if (searchBtree(page, key, &dataPage, &nextPage)) {
-            if (!null(page_pointer)) *page_pointer = dataPage;
+        // Read through this B-tree
+        if (searchIndexPageForKeyInternal(page, key, findEmpty, &nextPage, bTreeIndex, &dataPage)) {
+            if (!null(foundDataPage)) *foundDataPage = dataPage;
+            if (!null(foundIndexPage)) *foundIndexPage = nextPage;
             return true;
         }
 
         // If not found, try to go to the next index page
         if (!isValidPointer(nextPage)) {
-            return false;
+            return false; // Ran out of pages
         }
         if (nextPage == currentPage) {
             LOG("Circular link at %x -> %x", currentPage, nextPage)
@@ -527,25 +562,67 @@ static bool tryFindKeyInternal(const mdbSession_t* session, void* file, mdbIndex
         currentPage = nextPage;
     }
     return false;
+
 }
 
 /** Search the given index file for a key.
  * @param session active DB session
- * @param file file to search. Must be <c>session->cacheFile</c> or <c>session->indexFile</c>
  * @param key key to search for
- * @param pagePointer [Optional] if key is found, the data page pointer for the end of the document is written here.
- * @returns <c>true</c> if the key was found, <c>false</c> otherwise*/
-static bool tryFindKey(const mdbSession_t* session, void* file, const uint32_t key, PagePointer_t* pagePointer) {
-    if (null(session) || null(file)) return false;
+ * @param findEmpty if <c>true</c>, return the first unused slot found in the search
+ * @param foundIndexPage [Optional] page pointer to index file for the found item
+ * @param bTreeIndex [Optional] Index of b-tree data where the key was found
+ * @param foundDataPage [Optional] page pointer to data file for the found key
+ * @returns <c>true</c> if the key or slot was found, <c>false</c> otherwise
+ */
+static bool searchIndexForKey(
+    const mdbSession_t* session,
+    const uint32_t key, const bool findEmpty,
+    PagePointer_t* foundIndexPage, int32_t* bTreeIndex, PagePointer_t* foundDataPage) {
 
-    auto page = NEW(mdbIndexPage_t);
-    if (null(page)) return false;
+    if (null(session)) return false;
 
-    let result = tryFindKeyInternal(session, file, page, key, pagePointer);
+    auto pageBuffer = NEW(mdbIndexPage_t);
+    if (null(pageBuffer)) return false;
 
-    FREE(&page)
+    bool found = false;
+    if (!null(session->cacheFile)) {
+        found = searchIndexForKeyInternal(
+            session, session->cacheFile, pageBuffer,
+            key, findEmpty,
+            foundIndexPage, bTreeIndex, foundDataPage);
+    }
+    if (!found && !session->cacheIsComplete) {
+        found = searchIndexForKeyInternal(
+            session, session->indexFile, pageBuffer,
+            key, findEmpty,
+            foundIndexPage, bTreeIndex, foundDataPage);
+    }
 
-    return result;
+    FREE(&pageBuffer)
+
+    return found;
+}
+
+/** Calculate how many data pages are required for a data size.
+ * This will give a count of 1 if data size is zero.
+ * @param fromStart if <c>true</c>, include a first page (larger)
+ * @param dataSize number of bytes to store
+ * @returns number of pages required
+ */
+static size_t calculateDataPages(const bool fromStart, const size_t dataSize) {
+    size_t remains = dataSize;
+
+    if (fromStart) {
+        if (dataSize <= mdbDataFirstPage_t::BodyBytes) return 1;
+        remains -= mdbDataFirstPage_t::BodyBytes;
+    }
+
+    let fullPages = remains / mdbDataLinkPage_t::BodyBytes;
+    let totalFull = fullPages * mdbDataLinkPage_t::BodyBytes;
+    let partial = remains - totalFull;
+
+    if (partial > 0) return fullPages + 2;
+    return fullPages + 1;
 }
 
 #pragma endregion "Internal functions"
@@ -561,16 +638,15 @@ bool mdb_exists(mdbSession_t* session, const uint32_t key) {
     PagePointer_t pointer = InvalidLinkMarker;
 
     if (null(session)) return false;
-    if (tryWakeCache(session)) {
-        if (tryFindKey(session, session->cacheFile, key, &pointer)) return isValidPointer(pointer);
-        if (session->cacheIsComplete) return false;
-    }
-
+    tryWakeCache(session);
     if (!tryWakeIndex(session)) {
         return false;
     }
 
-    return tryFindKey(session, session->indexFile, key, &pointer);
+    if (searchIndexForKey(session, key, false, nullptr, nullptr, &pointer)) {
+        return isValidPointer(pointer);
+    }
+    return false;
 }
 
 
@@ -583,6 +659,13 @@ bool mdb_exists(mdbSession_t* session, const uint32_t key) {
  * @returns number of bytes read, or <c>-1</c> on error or document not found.
  */
 size_t mdb_read(const mdbSession_t* session, uint32_t key, size_t offset, char* buffer, size_t bufferSize) {
+
+    // PLAN:
+    // 1. Find in index
+    // 2. Search back in pages to find start, tracking page links (just real ones)
+    // 3. Find page at start of offset
+    // 4. read forward through list of pages into buffer
+
     return -1;
 }
 
@@ -593,9 +676,11 @@ size_t mdb_read(const mdbSession_t* session, uint32_t key, size_t offset, char* 
  * @param size number of bytes to write into database
  * @returns <c>true</c> if the key is stored, <c>false</c> if not stored or if there is an error
  */
-bool mdb_overwrite(const mdbSession_t* session, uint32_t key, const char* buffer, size_t size) {
+bool mdb_overwrite(const mdbSession_t* session, uint32_t key, const char* buffer, const size_t size) {
+    if (null(session) || null(buffer) || size <= 0) return false;
+
     // PLAN:
-    // 1. Calculate data pages required
+    // 1. Calculate data pages required (???)
     // 2. Try to get pages from free list, or write new pages
     // 3. Write data to data file
     // 4. Find index entry for existing data
@@ -603,6 +688,52 @@ bool mdb_overwrite(const mdbSession_t* session, uint32_t key, const char* buffer
     //    Or write a new index page
     // 5. Set new index links
     // 6. write old pages to free list (if we have existing data)
+    //    Set pointers and CRC to invalid on freed pages
+
+    // Use this to allocate new pages in a block if we don't have enough free pages
+    int32_t dataPagesRequired = calculateDataPages(true, size);
+
+    // To save allocated memory, we will get new pages and fill them one-by-one.
+
+    bool firstPage = true;
+    size_t remaining = size;
+    size_t cursor = 0;
+    PagePointer_t prevDataPage = InvalidLinkMarker;
+    PagePointer_t targetDataPage = InvalidLinkMarker;
+
+    while (remaining > 0) {
+        if (!tryFindFreeDataPage(session, &targetDataPage)) { // find a free page
+            if (!tryAllocatePageBatch(session, dataPagesRequired, &targetDataPage)) { // allocate pages, put all in free list, return one of them
+                LOG("Failed to allocate pages!")
+                return false;
+            }
+        }
+
+        // Write page, don't remove from free list yet
+        writeDataPage(session, firstPage, targetDataPage, prevDataPage, buffer, &cursor, &remaining);
+
+        dataPagesRequired--;
+        firstPage = false;
+    }
+
+    PagePointer_t indexPage = InvalidLinkMarker;
+    int32_t bTreeIndex = -1;
+
+    // Remove all pages in the document from the free list
+    markDocumentUnfree(targetDataPage);
+
+    if (!searchIndexForKey(session, key, false, &indexPage, &indexSlot, &oldDataPage)) {
+        if (!searchIndexForKey(session, key, true, &indexPage, &indexSlot, &oldDataPage)) {
+            //
+        }
+    }
+
+    if (isValidPointer(/*from existing index*/)) {
+        // TODO: update index, remember to write cache AND storage
+    } else {
+        // TODO: add index, remember to write cache AND storage
+    }
+
     return false;
 }
 
@@ -616,6 +747,8 @@ bool mdb_overwrite(const mdbSession_t* session, uint32_t key, const char* buffer
  * @remark writing a document in a large number of small append calls wastes space in the database storage
  */
 bool mdb_append(const mdbSession_t* session, uint32_t key, const char* buffer, size_t size) {
+    if (null(session) || null(buffer)) return false;
+
     // PLAN:
     // 1. Find index entry for existing data
     //    If nothing, run mdb_overwrite(), and return
@@ -633,6 +766,13 @@ bool mdb_append(const mdbSession_t* session, uint32_t key, const char* buffer, s
  * @returns <c>true</c> if the key is removed, <c>false</c> if not present or if there is an error
  */
 bool mdb_delete(const mdbSession_t* session, uint32_t key) {
+    if (null(session)) return false;
+
+    // PLAN:
+    // 1. Find index entry for existing data
+    // 2. Set pointers to invalid
+    // 3. Add data pages to free list
+    //    Set pointers and CRC to invalid on freed pages
     return false;
 }
 #pragma endregion "Public functions"
