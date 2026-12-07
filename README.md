@@ -28,13 +28,15 @@ It also supports PSRAM caching of index data where both reading and writing are 
 It is assumed that at least 4 files can be held open at once.
 If not, the access functions must handle swapping open/close of files.
 
-The length of individual data items is limited to 64kb.
+The length of individual data items is limited to 64kb, and is optimised for 59 bytes of data or less.
 
 ## Design
 
 ### Paired links
 
-Whenever a page points to another page, a _pair_ of links is used: `L1` and `L2`.
+Whenever a page points to another page, `PagePtr` is used.
+
+`PagePtr` is a _pair_ of links: `L1` and `L2`.
 
 - If `L1` is valid, it is used
 - if `L1` is invalid and `L2` is valid, `L2` is used
@@ -43,34 +45,39 @@ Whenever a page points to another page, a _pair_ of links is used: `L1` and `L2`
 
 Links are 32 bits.
 
-The top 8 bits are a marker: `0x00` is valid,
-Any non-zero value is considered invalid (to cover corruption or uninitialised data).
-The default _invalid_ value is `0xFF`.
+The top 8 bits are a marker:
+- `0x00` is valid: this is the value to use
+- `0xC3` is stale: this is the valid value, but was about to be marked invalid
+- `0xFF` is invalid: this value should not be used
+
+Any non- `0x00`/`0xC3` value is considered invalid (to cover corruption or uninitialised data).
+
+No link should ever have both parts marked valid. Only unused links should have both parts `0xFF`.
 
 The bottom 24 bits are the page pointer (these point to the fixed size pages, not bytes of data).
 This allows for 16'777'215 pages for each file type.
 This limits files to maximum sizes:
 - `IDX.UDB`: 2.6 GiB (258 MiB for full database with ideally stored b-tree)
 - `FRE.UDB`: 15.8 GiB (should usually stay under 2kiB)
-- `DOC.UDB`: 512 MiB
+- `DOC.UDB`: 1 GiB
 
 #### Updating links
 
-| Phase                | Action      | L1 State        | L2 State        | Actual target  |
-|----------------------|-------------|-----------------|-----------------|----------------|
-| No link              |             | `0xFF xxXXxxXX` | `0xFF xxXXxxXX` | None           |
-| Writing 1st link     | Write L1    | `0xFF 11111111` | `0xFF xxXXxxXX` | `11111111`     |
-|                      | Enable L1   | `0x00 11111111` | `0xFF xxXXxxXX` | `11111111`     |
-| Changing to 2nd link | Write L2    | `0x00 11111111` | `0xFF 22222222` | `11111111`     |
-|                      | Enable L2   | `0x00 11111111` | `0x00 22222222` | `11111111` (!) |
-|                      | Disable L1  | `0xFF 11111111` | `0x00 22222222` | `22222222`     |
-| Changing to 3rd link | Write L1    | `0xFF 33333333` | `0x00 22222222` | `22222222`     |
-|                      | Enable L1   | `0x00 33333333` | `0x00 22222222` | `33333333` (!) |
-|                      | Disable L2  | `0x00 33333333` | `0xFF 22222222` | `33333333`     |
+| Phase            | Action     | L1 State        | L2 State        | Actual target |
+|------------------|------------|-----------------|-----------------|---------------|
+| No link          |            | `0xFF xxXXxxXX` | `0xFF xxXXxxXX` | None          |
+| Writing 1st link | Write L1   | `0xFF 11111111` | `0xFF xxXXxxXX` | `11111111`    |
+|                  | Enable L1  | `0x00 11111111` | `0xFF xxXXxxXX` | `11111111`    |
+| Changing to 2nd  | Write L2   | `0x00 11111111` | `0xFF 22222222` | `11111111`    |
+|                  | Stale L1   | `0xC3 11111111` | `0xFF 22222222` | `11111111`    |
+|                  | Enable L2  | `0xC3 11111111` | `0x00 22222222` | `11111111`    |
+|                  | Disable L1 | `0xFF 11111111` | `0x00 22222222` | `22222222`    |
+| Changing to 3rd  | Write L1   | `0xFF 33333333` | `0x00 22222222` | `22222222`    |
+|                  | Stale L2   | `0xFF 33333333` | `0xC3 22222222` | `22222222`    |
+|                  | Enable L1  | `0x00 33333333` | `0xC3 22222222` | `33333333`    |
+|                  | Disable L2 | `0x00 33333333` | `0xFF 22222222` | `33333333`    |
 
 Then alternate between "changing to 2nd link" and "changing to 3rd link".
-
-Note: with simple valid/invalid, there are 2 crash-unsafe spots.
 
 #### Lifecycle of data
 
@@ -100,13 +107,12 @@ All files are 8+3 named for compatibility with FAT filesystems.
 Each `Type` has 3 files:
 - `NAME_IDX.UDB`: (1016 byte pages, 63 links-per-page) Index nodes that map `Index` to a `PagePtr` in `_DOC.UDB`
 - `NAME_FRE.UDB`: (1016 byte pages) List of 'free' pages in `_DOC.UDB`
-- `NAME_DOC.UDB`: (  32 byte pages) Set of document pages
+- `NAME_DOC.UDB`: (  64 byte pages) Set of document pages
 
-A valid database needs at least one page in each file, for a minimum of 2072 bytes.
+A valid database needs at least one page in each file, for a minimum of 2104 bytes.
 A reasonable minimum size for a database is 100kb
 
-All Files are a list of fixed size (1024 byte?) 'pages'; each file has a different layout for each page. `PagePtr` are **SInt32**. Negative page numbers are invalid, top byte should be 0x00 (Up to 16'777'215 pages possible, 511MB upper limit for data per `Type`).
-Links can be invalidated by writing `0xFF` to the MSB of any link.
+All Files are a list of fixed size 'pages'; each file has a different layout for each page. `PagePtr` are **SInt32**. Negative page numbers are invalid, top byte should be 0x00 (Up to 16'777'215 pages possible, 1GiB upper limit for data per `Type`).
 
 All pages in `IDX.UDB` and `DOC.UDB` end with a CRC32 checksum, which includes all bytes and headers.
 
@@ -167,16 +173,16 @@ small documents. This is marked by having the top 3 bits of the length set.
 
 Document pages can be partially filled, and have a data length.
 
-First page (27 bytes data, 5 bytes meta):
+First page (59 bytes data, 5 bytes meta - 92%):
 ```plain
     Head: [8:Length | 0xE0]
-    Body: [208:Data(27 bytes)]
+    Body: [472:Data(59 bytes)]
     Foot: [32:CRC32]
 ```
 
-Following pages (19 bytes data, 13 bytes meta):
+Following pages (51 bytes data, 13 bytes meta - 79%):
 ```plain
     Head: [8:Length & 0x1F]
-    Body: [152:Data(19 bytes)]
+    Body: [408:Data(51 bytes)]
     Foot: [32:L1][32:L2][32:CRC32]
 ```

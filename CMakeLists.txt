@@ -10,7 +10,7 @@ add_library(${CMAKE_PROJECT_NAME}_run STATIC src/library.cpp)
 #set(CMAKE_CXX_FLAGS "--coverage")
 
 # generate debug information
-set(CMAKE_CXX_FLAGS "-g")
+set(CMAKE_CXX_FLAGS "-g -Os")
 
 include_directories(src)
 add_subdirectory(src)
