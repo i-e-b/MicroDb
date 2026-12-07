@@ -56,27 +56,38 @@ typedef struct mdbSession_t {
     //PagePointer_t lastKeyDataPage;
 } mdbSession_t;
 
+/** A pair of page links (used to support crash-resistant changes) */
+typedef struct mdbLinkPair_t {
+    PagePointer_t L1; //!< First link (used if valid)
+    PagePointer_t L2; //!< Second list (used if valid AND L1 is not valid)
+} mdbLinkPair_t;
+
+/*
+    [6048:Data (63 entry implicit B-tree of {[32:Index], [32:L1], [32:L2]})]
+    [2048:Links (32 entry links to further B-trees {[32:L1][32:L2]})]
+    [32:CRC32]
+*/
+
 /** Entry from index B-tree */
 typedef struct mdbBTreeEntry_t {
     uint32_t Key; //!< Key value
-    PagePointer_t Link; //!< Page pointer into data file
+    mdbLinkPair_t Links; //!< Page pointer into data file. If this is invalid, the entry is empty.
 } mdbBTreeEntry_t;
 
 /** Structure of an index page */
 typedef struct mdbIndexPage_t {
-    static constexpr int32_t DataSize = 126;
+    static constexpr int32_t DataSize = 63;
+    static constexpr int32_t LinkSize = 32;
 
-    PagePointer_t L1; //!< First link (used if valid)
-    PagePointer_t L2; //!< Second list (used if valid AND L1 is not valid)
-    mdbBTreeEntry_t Data[DataSize]; //!< B-tree page
+    mdbBTreeEntry_t Data[DataSize]; //!< B-tree entries
+    mdbLinkPair_t Links[LinkSize]; //!< Link entries
     Crc32_t CRC32; //!< checksum of entire page
 } mdbIndexPage_t;
 
 /** Structure of an free-list page */
 typedef struct mdbFreePage_t {
-    PagePointer_t L1; //!< First link (used if valid)
-    PagePointer_t L2; //!< Second list (used if valid AND L1 is not valid)
-    PagePointer_t Pages[252]; //!< List of free pages
+    mdbLinkPair_t NextFreePage; //!< Links to next free page
+    PagePointer_t Pages[251]; //!< List of free pages
     Crc32_t CRC32; //!< checksum of entire page
 } mdbFreePage_t;
 
@@ -94,8 +105,7 @@ typedef struct mdbDataFirstPage_t {
 typedef struct mdbDataLinkPage_t {
     uint8_t LengthHeader; //!< Length of data ON THIS PAGE, with <c>FirstPageMarker</c>
     uint8_t Body[19]; //!< Data stored in page
-    PagePointer_t L1; //!< First link (used if valid)
-    PagePointer_t L2; //!< Second list (used if valid AND L1 is not valid)
+    mdbLinkPair_t PreviousData; //!< Link to 'next' page, which is data earlier in the document
     Crc32_t CRC32; //!< checksum of entire page
 } mdbDataLinkPage_t;
 
@@ -273,6 +283,24 @@ static uint32_t crc32_finish(const uint32_t* crc) {
 
 #pragma region "Internal functions"
 
+/** Check a link pair to see if it can be followed.
+ * @param link link pair to inspect
+ * @param pagePtr [Optional] if the link can be followed, the page pointer is written here
+ * @returns <c>true</c> if of of the links is valid, <c>false</c> if both are invalid.
+ */
+static bool canFollowLink(const mdbLinkPair_t* link, PagePointer_t* pagePtr) {
+    if (null(link)) return false;
+
+    let v1 = (link->L1 & InvalidLinkMarker) == 0;
+    let v2 = (link->L2 & InvalidLinkMarker) == 0;
+
+    if (v1 && v2) {
+        LOG("Broken links: both valid (%d, %d)", link->L1, link->L2)
+        return false;
+    }
+
+}
+
 /** Try to open the cache file if not already open.
  * If the cache needs to be opened, it will load from storage.
  * @returns <c>true</c> if the cache is available on return. <c>false</c> if cache cannot be used.
@@ -354,11 +382,14 @@ static bool tryWakeIndex(mdbSession_t* session) {
             LOG("Failed to create new index page")
             return false;
         }
-        page->L1 = InvalidLinkMarker;
-        page->L2 = InvalidLinkMarker;
         for (auto & [Key, Link] : page->Data) {
             Key = 0;
-            Link = InvalidLinkMarker;
+            Link.L1 = InvalidLinkMarker;
+            Link.L2 = InvalidLinkMarker;
+        }
+        for (auto & [L1, L2] : page->Links) {
+            L1 = InvalidLinkMarker;
+            L2 = InvalidLinkMarker;
         }
         setIndexPageCrc32(page);
 
@@ -381,6 +412,7 @@ bool tryFindKeyInternal(mdbSession_t* session, void* file, mdbIndexPage_t* page,
     constexpr uint32_t bufLength = sizeof(mdbIndexPage_t);
 
     PagePointer_t nextPage = InvalidLinkMarker;
+    PagePointer_t dataPage = InvalidLinkMarker;
     uint32_t position = 0;
 
     while (true) {
@@ -394,8 +426,8 @@ bool tryFindKeyInternal(mdbSession_t* session, void* file, mdbIndexPage_t* page,
         }
 
         // TODO: Read through the B-tree, return if found
-        if (searchBtree(page->Data, key, &nextPage)) {
-            if (!null(page_pointer)) *page_pointer = nextPage;
+        if (searchBtree(page->Data, key, &dataPage, &nextPage)) {
+            if (!null(page_pointer)) *page_pointer = dataPage;
             return true;
         }
 
