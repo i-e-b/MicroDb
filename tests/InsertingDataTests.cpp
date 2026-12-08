@@ -62,32 +62,32 @@ static int32_t fakeWrite(void* file, uint32_t position, const uint8_t* buffer, i
 #pragma endregion "Fakes"
 
 TEST(InitialTests, Can_write_a_small_document) {
-    LOG("Alloc Balance: %d", Debug_AllocationBalance)
+    mLOG("Alloc Balance: %d", Debug_AllocationBalance)
 
     auto cache = mdb_configure(10 KILOBYTES, fakeOpen, fakeClose, fakeSize, fakeRead, fakeWrite);
     auto store = mdb_configure(100 KILOBYTES, fakeOpen, fakeClose, fakeSize, fakeRead, fakeWrite);
 
     auto session = mdb_createOrOpen("TEST", cache, store);
-    LOG("Alloc Balance: %d", Debug_AllocationBalance)
+    mLOG("Alloc Balance: %d", Debug_AllocationBalance)
     GTEST_ASSERT_NE(nullptr, session);
 
     auto found = mdb_exists(session, 0xDEADFACE);
-    LOG("Alloc Balance: %d", Debug_AllocationBalance)
+    mLOG("Alloc Balance: %d", Debug_AllocationBalance)
     GTEST_ASSERT_EQ(false, found);
 
     auto wrote = mdb_overwrite(session, 0xDEADFACE, "This is my data!", 16);
-    LOG("Alloc Balance: %d", Debug_AllocationBalance)
+    mLOG("Alloc Balance: %d", Debug_AllocationBalance)
     GTEST_ASSERT_EQ(true, wrote);
 
     found = mdb_exists(session, 0xDEADFACE);
-    LOG("Alloc Balance: %d", Debug_AllocationBalance)
+    mLOG("Alloc Balance: %d", Debug_AllocationBalance)
     GTEST_ASSERT_EQ(true, found);
 
     mdb_freeConfig(&cache);
     mdb_freeConfig(&store);
     mdb_freeSession(&session);
 
-    LOG("Alloc Balance: %d\n", Debug_AllocationBalance)
+    mLOG("Alloc Balance: %d\n", Debug_AllocationBalance)
 
     GTEST_ASSERT_EQ(0, Debug_AllocationBalance);
 }

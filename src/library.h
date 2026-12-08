@@ -78,7 +78,7 @@ size_t mdb_read(const mdbSession_t* session, uint32_t key, size_t offset, char* 
  * @param size number of bytes to write into database
  * @returns <c>true</c> if the key is stored, <c>false</c> if not stored or if there is an error
  */
-bool mdb_overwrite(mdbSession_t* session, uint32_t key, const char* buffer, size_t size);
+bool mdb_overwrite(mdbSession_t* session, uint32_t key, const char* buffer, int32_t size);
 
 /** Write a document, adding to any existing data
  * @param session a valid MicroDb session (with Type name)
@@ -89,7 +89,7 @@ bool mdb_overwrite(mdbSession_t* session, uint32_t key, const char* buffer, size
  *
  * @remark writing a document in a large number of small append calls wastes space in the database storage
  */
-bool mdb_append(mdbSession_t* session, uint32_t key, const char* buffer, size_t size);
+bool mdb_append(mdbSession_t* session, uint32_t key, const char* buffer, int32_t size);
 
 /** Delete a key and its data, if present
  * @param session a valid MicroDb session (with Type name)

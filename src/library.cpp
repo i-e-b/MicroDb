@@ -98,7 +98,7 @@ typedef struct mdbFreePage_t {
 typedef struct mdbDataFirstPage_t {
     static constexpr int32_t BodyBytes = 59;
 
-    uint8_t LengthHeader; //!< Length of data ON THIS PAGE, with <c>FirstPageMarker</c>
+    uint8_t LengthHeader; //!< Length of data ON THIS PAGE; <b>MUST</b> have <c>FirstPageMarker</c>
     uint8_t Body[BodyBytes]; //!< Data stored in page
     Crc32_t CRC32; //!< checksum of entire page
 } mdbDataFirstPage_t;
@@ -107,7 +107,7 @@ typedef struct mdbDataFirstPage_t {
 typedef struct mdbDataLinkPage_t {
     static constexpr int32_t BodyBytes = 51;
 
-    uint8_t LengthHeader; //!< Length of data ON THIS PAGE, with <c>FirstPageMarker</c>
+    uint8_t LengthHeader; //!< Length of data ON THIS PAGE, WITHOUT <c>FirstPageMarker</c>, masked with <c>PageLengthMask</c>
     uint8_t Body[BodyBytes]; //!< Data stored in page
     mdbLinkPair_t PreviousData; //!< Link to 'next' page, which is data earlier in the document
     Crc32_t CRC32; //!< checksum of entire page
@@ -140,18 +140,18 @@ mdbConfig_t* mdb_configure(
     const mdb_Read_t read, const mdb_Write_t write
 ) {
     if (sizeLimit < MinimumStorageSize) {
-        LOG("Invalid size. Expected at least %lld, got %lld.", MinimumStorageSize, sizeLimit)
+        mLOG("Invalid size. Expected at least %lld, got %lld.", MinimumStorageSize, sizeLimit)
         return nullptr;
     }
 
     if (null(open) || null(close) || null(read) || null(write)) {
-        LOG("Configuration must supply all file functions")
+        mLOG("Configuration must supply all file functions")
         return nullptr;
     }
 
     let result = NEW(mdbConfig_t);
     if (null(result)) {
-        LOG("Failed to allocate memory")
+        mLOG("Failed to allocate memory")
         return nullptr;
     }
 
@@ -197,7 +197,7 @@ mdbSession_t* mdb_createOrOpen(const char typeName[4], mdbConfig_t* cache, mdbCo
 
     if (null(result)) return nullptr;
     if (!normaliseName(typeName, result->typeName)) {
-        LOG("Invalid type name '%s'. Must be 4 characters in the range '0'..'9', 'A'..'Z'.", typeName)
+        mLOG("Invalid type name '%s'. Must be 4 characters in the range '0'..'9', 'A'..'Z'.", typeName)
         FREE(&result)
         return nullptr;
     }
@@ -308,7 +308,7 @@ static bool tryFollowLink(const mdbLinkPair_t* link, PagePointer_t* pagePtr) {
     // Unfollowable states
     if (!active1 && !active2) return false; // Invalid link (no target)
     if ((active1 && active2) || (stale1 && stale2)) { // Broken link (2 targets)
-        LOG("Broken links: both links in same state (L1=%x, L2=%x)", link->L1, link->L2)
+        mLOG("Broken links: both links in same state (L1=%x, L2=%x)", link->L1, link->L2)
         return false;
     }
 
@@ -324,18 +324,18 @@ static bool tryFollowLink(const mdbLinkPair_t* link, PagePointer_t* pagePtr) {
 
     // Crash recovery states
     if (stale1) { // Use 2
-        LOG("DB crash during link switch L1->L2")
+        mLOG("DB crash during link switch L1->L2")
         if (!null(pagePtr)) *pagePtr = link->L2;
         return true;
     }
     if (stale2) { // Use 1
-        LOG("DB crash during link switch L2->L1")
+        mLOG("DB crash during link switch L2->L1")
         if (!null(pagePtr)) *pagePtr = link->L1;
         return true;
     }
 
     // Should never happen
-    LOG("Broken links: Unexpected link states (L1=%x, L2=%x)", link->L1, link->L2)
+    mLOG("Broken links: Unexpected link states (L1=%x, L2=%x)", link->L1, link->L2)
     return false;
 }
 
@@ -345,8 +345,8 @@ static bool tryFollowLink(const mdbLinkPair_t* link, PagePointer_t* pagePtr) {
  * @param dataSize number of bytes to store
  * @returns number of pages required
  */
-static size_t calculateDataPages(const bool fromStart, const size_t dataSize) {
-    size_t remains = dataSize;
+static int32_t calculateDataPages(const bool fromStart, const int32_t dataSize) {
+    int32_t remains = dataSize;
 
     if (fromStart) {
         if (dataSize <= mdbDataFirstPage_t::BodyBytes) return 1;
@@ -410,7 +410,7 @@ static bool tryWakeCache(const mdbSession_t* session) {
     // TODO: create file and load from store:
     if (null(session->cache)) return false;
 
-    LOG("Cache loading is not yet implemented")
+    mLOG("Cache loading is not yet implemented")
     return false;
 }
 
@@ -436,20 +436,20 @@ static bool tryWakeIndex(mdbSession_t* session) {
     // Try to open the file
     session->indexFile = session->store->open(name);
     if (null(session->indexFile)) {
-        LOG("Failed to open file '%s'", name)
+        mLOG("Failed to open file '%s'", name)
         return false;
     }
-    LOG("Opened file '%s'", name)
+    mLOG("Opened file '%s'", name)
 
     // Test if first page is in place: at least one of the first two links should have the invalid mark
     uint8_t links[8] = {};
     let read = session->store->read(session->indexFile, 0, links, 8);
 
     if (read < 8 || (links[0] != 0xFF && links[4] != 0xFF)) {
-        LOG("File '%s' is empty, will fill with empty index page", name)
+        mLOG("File '%s' is empty, will fill with empty index page", name)
         auto page = NEW(mdbIndexPage_t);
         if (null(page)) {
-            LOG("Failed to create new index page")
+            mLOG("Failed to create new index page")
             return false;
         }
         for (auto & [Key, Link] : page->Data) {
@@ -469,10 +469,10 @@ static bool tryWakeIndex(mdbSession_t* session) {
         FREE(&page)
 
         if (written < expectedLength) {
-            LOG("Failed to write new index page")
+            mLOG("Failed to write new index page")
             return false;
         }
-        LOG("File '%s' written with root index page", name)
+        mLOG("File '%s' written with root index page", name)
     }
 
     return true;
@@ -500,20 +500,20 @@ static bool tryWakeFreeList(mdbSession_t* session) {
     // Try to open the file
     session->freeFile = session->store->open(name);
     if (null(session->freeFile)) {
-        LOG("Failed to open file '%s'", name)
+        mLOG("Failed to open file '%s'", name)
         return false;
     }
-    LOG("Opened file '%s'", name)
+    mLOG("Opened file '%s'", name)
 
     // Test if first page is in place: at least one of the first two links should have the invalid mark
     uint8_t links[8] = {};
     let read = session->store->read(session->freeFile, 0, links, 8);
 
     if (read < 8 || (links[0] != 0xFF && links[4] != 0xFF)) {
-        LOG("File '%s' is empty, will fill with empty free page", name)
+        mLOG("File '%s' is empty, will fill with empty free page", name)
         auto page = NEW(mdbFreePage_t);
         if (null(page)) {
-            LOG("Failed to create new free page")
+            mLOG("Failed to create new free page")
             return false;
         }
         page->NextFreePage.L1 = InvalidLinkMarker;
@@ -530,10 +530,10 @@ static bool tryWakeFreeList(mdbSession_t* session) {
         FREE(&page)
 
         if (written < expectedLength) {
-            LOG("Failed to write new free page")
+            mLOG("Failed to write new free page")
             return false;
         }
-        LOG("File '%s' written with root free page", name)
+        mLOG("File '%s' written with root free page", name)
     }
 
     return true;
@@ -544,23 +544,86 @@ static bool tryWakeDataFile(mdbSession_t* session) {
 }
 
 /**
- * Try to allocate and initialise a number of data pages. They will all be added to the free list
+ * Internal to <c>tryAllocatePageBatchInternal()</c>
+ * Try to allocate and initialise a number of data pages
  * @param session active DB session
+ * @param pageBuffer allocated page memory
  * @param dataPagesRequired number of pages to allocate
- * @param firstDataPage one of the allocated pages, if any
+ * @param firstDataPage first of the allocated pages, if any
  * @return <c>true</c> if all pages were allocated, <c>false</c> otherwise.
  */
-static bool tryAllocatePageBatch(mdbSession_t* session, int32_t dataPagesRequired, PagePointer_t* firstDataPage) {
+static bool tryAllocatePageBatchInternal(mdbSession_t* session, mdbDataFirstPage_t* pageBuffer, const int32_t dataPagesRequired, PagePointer_t* firstDataPage) {
     if (dataPagesRequired < 1 || dataPagesRequired > LinkPointerMask) return false;
     if (!null(firstDataPage)) *firstDataPage = InvalidLinkMarker;
+
+    constexpr int32_t pageSize = sizeof(mdbDataFirstPage_t);
 
     // Check session is ready
     if (null(session)) return false;
     if (!tryWakeFreeList(session)) return false;
     if (!tryWakeDataFile(session)) return false;
 
+    // Build blank data file
+    pageBuffer->CRC32 = 0;
+    pageBuffer->LengthHeader = FirstPageMarker;
+    for (auto &byte : pageBuffer->Body) {
+        byte = 0;
+    }
+
     // Find last data page
-    // TODO: continue here
+    let existingSize      = session->store->size(session->dataFile);
+    let existingPageCount = existingSize / pageSize;
+    auto startPageByte = existingPageCount * pageSize;
+
+    // Write block for any missing bytes to alignment
+    if (existingSize > startPageByte) {
+        // File alignment is wrong. Add more data to align
+        // TODO: this can probably be generalised
+        startPageByte += pageSize;
+        let missingBytes = startPageByte - existingSize;
+        if (missingBytes > pageSize) {
+            mLOG("Alignment math is wrong!")
+            return false;
+        }
+        let actual = session->store->write(session->dataFile, existingSize, reinterpret_cast<const uint8_t*>(pageBuffer), missingBytes);
+        if (actual != missingBytes) {
+            mLOG("Alignment failed!")
+            return false;
+        }
+        mLOG("Fixed file alignment")
+    }
+
+    if (!null(firstDataPage)) *firstDataPage = startPageByte / pageSize;
+
+    // Write the page multiple times
+    for (int32_t i = 0; i < dataPagesRequired; ++i) {
+        let actual = session->store->write(session->dataFile, existingSize, reinterpret_cast<const uint8_t*>(pageBuffer), pageSize);
+        if (actual != pageSize) {
+            mLOG("Failed to allocate all pages")
+            return false;
+        }
+    }
+}
+
+/**
+ * Try to allocate and initialise a number of data pages
+ * @param session active DB session
+ * @param dataPagesRequired number of pages to allocate
+ * @param firstDataPage pointer to first of the allocated pages, if any
+ * @return <c>true</c> if all pages were allocated, <c>false</c> otherwise.
+ */
+static bool tryAllocatePageBatch(mdbSession_t* session, int32_t dataPagesRequired, PagePointer_t* firstDataPage) {
+
+    if (null(session)) return false;
+
+    auto pageBuffer = NEW(mdbDataFirstPage_t);
+    if (null(pageBuffer)) return false;
+
+    let result = tryAllocatePageBatchInternal(session, pageBuffer, dataPagesRequired, firstDataPage);
+
+    FREE(&pageBuffer)
+
+    return result;
 }
 
 /** Internal to <c>searchIndexForKey()</c>
@@ -654,13 +717,13 @@ static bool searchIndexForKeyInternal(
         let position = currentPage * sizeof(mdbIndexPage_t);
         let read = session->store->read(file, position, reinterpret_cast<uint8_t *>(pageBuffer), bufLength);
         if (read < bufLength) {
-            LOG("File was truncated at %llx.", position)
+            mLOG("File was truncated at %llx.", position)
             return false;
         }
 
         // Error if page is corrupt
         if (!isIndexPageValid(pageBuffer)) {
-            LOG("Found corrupt page at position %llx.", position)
+            mLOG("Found corrupt page at position %llx.", position)
             return false;
         }
 
@@ -676,7 +739,7 @@ static bool searchIndexForKeyInternal(
             return false; // Ran out of pages
         }
         if (nextPage == currentPage) {
-            LOG("Circular link at %x -> %x", currentPage, nextPage)
+            mLOG("Circular link at %x -> %x", currentPage, nextPage)
             return false;
         }
 
@@ -776,13 +839,13 @@ static bool tryFindFreeDataPageInternal(
         let position = currentPage * sizeof(mdbFreePage_t);
         let read = session->store->read(freeFile, position, reinterpret_cast<uint8_t *>(pageBuffer), bufLength);
         if (read < bufLength) {
-            LOG("File was truncated at %llx.", position)
+            mLOG("File was truncated at %llx.", position)
             return false;
         }
 
         // Error if page is corrupt
         if (!isFreePageValid(pageBuffer)) {
-            LOG("Found corrupt page at position %llx.", position)
+            mLOG("Found corrupt page at position %llx.", position)
             return false;
         }
 
@@ -798,7 +861,7 @@ static bool tryFindFreeDataPageInternal(
             return false; // Ran out of pages
         }
         if (nextPage == currentPage) {
-            LOG("Circular link at %x -> %x", currentPage, nextPage)
+            mLOG("Circular link at %x -> %x", currentPage, nextPage)
             return false;
         }
 
@@ -826,6 +889,43 @@ static bool tryFindFreeDataPage(const mdbSession_t* session, PagePointer_t* foun
     FREE(&pageBuffer)
 
     return found;
+}
+
+/** Internal to <c>tryWriteFreeListRange()</c>
+ * Try to add a set of contiguous data pages to the free list
+ *
+ * @param session active database session
+ * @param firstPage page with the lowest page pointel
+ * @param numberOfPages number of pages to add. Can be <c>1</c> for a single page
+ * @param pageBuffer allocated memory for reading and writing pages
+ * @returns <c>true</c> if pages added to free list, <c>false</c> otherwise.
+ */
+static bool tryWriteFreeListRangeInternal(mdbSession_t* session, const PagePointer_t firstPage, const int32_t numberOfPages, mdbFreePage_t* pageBuffer) {
+    // TODO: continue here.
+
+    // Walk through pages, try to put as many free links as possible
+    // Any time we can't put any link, write a new page
+}
+
+/** Try to add a set of contiguous data pages to the free list
+ * @param session active database session
+ * @param firstPage page with the lowest page pointel
+ * @param numberOfPages number of pages to add. Can be <c>1</c> for a single page
+ * @returns <c>true</c> if pages added to free list, <c>false</c> otherwise.
+ */
+static bool tryWriteFreeListRange(mdbSession_t* session, const PagePointer_t firstPage, const int32_t numberOfPages) {
+    if (null(session)) return false;
+    if (!isValidPointer(firstPage)) return false;
+    if (numberOfPages < 1) return false;
+
+    auto pageBuffer = NEW(mdbFreePage_t);
+    if (null(pageBuffer)) return false;
+
+    let result = tryWriteFreeListRangeInternal(session, firstPage, numberOfPages, pageBuffer);
+
+    FREE(&pageBuffer)
+
+    return result;
 }
 
 #pragma endregion "Internal functions"
@@ -879,7 +979,7 @@ size_t mdb_read(const mdbSession_t* session, uint32_t key, size_t offset, char* 
  * @param size number of bytes to write into database
  * @returns <c>true</c> if the key is stored, <c>false</c> if not stored or if there is an error
  */
-bool mdb_overwrite(mdbSession_t* session, uint32_t key, const char* buffer, const size_t size) {
+bool mdb_overwrite(mdbSession_t* session, uint32_t key, const char* buffer, const int32_t size) {
     if (null(session) || null(buffer) || size <= 0) return false;
 
     // PLAN:
@@ -894,7 +994,7 @@ bool mdb_overwrite(mdbSession_t* session, uint32_t key, const char* buffer, cons
     //    Set pointers and CRC to invalid on freed pages
 
     // Use this to allocate new pages in a block if we don't have enough free pages
-    size_t dataPagesRequired = calculateDataPages(true, size);
+    int32_t dataPagesRequired = calculateDataPages(true, size);
 
     // To save allocated memory, we will get new pages and fill them one-by-one.
 
@@ -905,17 +1005,24 @@ bool mdb_overwrite(mdbSession_t* session, uint32_t key, const char* buffer, cons
     PagePointer_t targetDataPage = InvalidLinkMarker;
 
     if (!tryWakeFreeList(session)) {
-        LOG("Failed to allocate free list!")
+        mLOG("Failed to allocate free list!")
         return false;
     }
 
     while (remaining > 0) {
         if (!tryFindFreeDataPage(session, &targetDataPage, nullptr, nullptr)) { // find a free page
-            if (!tryAllocatePageBatch(session, dataPagesRequired, &targetDataPage)) { // allocate pages, put all in free list, return one of them
-                LOG("Failed to allocate pages!")
+            // Allocate new pages, return the first one. All pages will be sequential
+            if (!tryAllocatePageBatch(session, dataPagesRequired, &targetDataPage)) {
+                mLOG("Failed to allocate pages!")
+                return false;
+            }
+            // Write pages to free list (targetDataPage..dataPagesRequired)
+            if (!tryWriteFreeListRange(session, targetDataPage, dataPagesRequired)) {
+                mLOG("Failed to write free pages")
                 return false;
             }
         }
+
 
         // Write page, don't remove from free list yet
         //TODO: writeDataPage(session, firstPage, targetDataPage, prevDataPage, buffer, &cursor, &remaining);
@@ -956,7 +1063,7 @@ bool mdb_overwrite(mdbSession_t* session, uint32_t key, const char* buffer, cons
  *
  * @remark writing a document in a large number of small append calls wastes space in the database storage
  */
-bool mdb_append(mdbSession_t* session, uint32_t key, const char* buffer, size_t size) {
+bool mdb_append(mdbSession_t* session, uint32_t key, const char* buffer, int32_t size) {
     if (null(session) || null(buffer)) return false;
 
     // PLAN:

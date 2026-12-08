@@ -9,10 +9,10 @@
 // //////////////////// //
 
 /** Write internal logs */
-#define LOG(...) { fprintf(stdout, "\n%s: ", __FUNCTION__); fprintf(stdout, __VA_ARGS__); fflush(stdout); }
+#define mLOG(...) { fprintf(stdout, "\n%s: ", __FUNCTION__); fprintf(stdout, __VA_ARGS__); fflush(stdout); }
 /* To disable logging, define as:
 
-#define LOG(...) { }
+#define mLOG(...) { }
 
 */
 

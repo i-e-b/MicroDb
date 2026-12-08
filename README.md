@@ -30,6 +30,8 @@ If not, the access functions must handle swapping open/close of files.
 
 The length of individual data items is limited to 64kb, and is optimised for 59 bytes of data or less.
 
+The database is designed for read-heavy workflows, including many reads for non-existent keys.
+
 ## Design
 
 ### Paired links
