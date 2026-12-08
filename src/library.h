@@ -29,6 +29,7 @@ typedef struct mdbSession_t mdbSession_t;
 mdbConfig_t* mdb_configure(
     size_t sizeLimit,
     mdb_OpenFile_t open, mdb_CloseFile_t close,
+    mdb_FileSize_t size,
     mdb_Read_t read, mdb_Write_t write
 );
 
@@ -77,7 +78,7 @@ size_t mdb_read(const mdbSession_t* session, uint32_t key, size_t offset, char* 
  * @param size number of bytes to write into database
  * @returns <c>true</c> if the key is stored, <c>false</c> if not stored or if there is an error
  */
-bool mdb_overwrite(const mdbSession_t* session, uint32_t key, const char* buffer, size_t size);
+bool mdb_overwrite(mdbSession_t* session, uint32_t key, const char* buffer, size_t size);
 
 /** Write a document, adding to any existing data
  * @param session a valid MicroDb session (with Type name)
@@ -88,14 +89,14 @@ bool mdb_overwrite(const mdbSession_t* session, uint32_t key, const char* buffer
  *
  * @remark writing a document in a large number of small append calls wastes space in the database storage
  */
-bool mdb_append(const mdbSession_t* session, uint32_t key, const char* buffer, size_t size);
+bool mdb_append(mdbSession_t* session, uint32_t key, const char* buffer, size_t size);
 
 /** Delete a key and its data, if present
  * @param session a valid MicroDb session (with Type name)
  * @param key a key to delete
  * @returns <c>true</c> if the key is removed, <c>false</c> if not present or if there is an error
  */
-bool mdb_delete(const mdbSession_t* session, uint32_t key);
+bool mdb_delete(mdbSession_t* session, uint32_t key);
 
 #pragma endregion "Querying"
 

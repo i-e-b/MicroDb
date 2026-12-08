@@ -57,9 +57,9 @@ No link should ever have both parts marked valid. Only unused links should have 
 The bottom 24 bits are the page pointer (these point to the fixed size pages, not bytes of data).
 This allows for 16'777'215 pages for each file type.
 This limits files to maximum sizes:
-- `IDX.UDB`: 2.6 GiB (258 MiB for full database with ideally stored b-tree)
-- `FRE.UDB`: 15.8 GiB (should usually stay under 2kiB)
-- `DOC.UDB`: 1 GiB
+- `IDX.MDB`: 2.6 GiB (258 MiB for full database with ideally stored b-tree)
+- `FRE.MDB`: 15.8 GiB (should usually stay under 2kiB)
+- `DOC.MDB`: 1 GiB
 
 #### Updating links
 
@@ -105,30 +105,30 @@ In PSRAM, each file is a linked-list of large memory sectors, plus a table of fi
 All files are 8+3 named for compatibility with FAT filesystems.
 
 Each `Type` has 3 files:
-- `NAME_IDX.UDB`: (1016 byte pages, 63 links-per-page) Index nodes that map `Index` to a `PagePtr` in `_DOC.UDB`
-- `NAME_FRE.UDB`: (1016 byte pages) List of 'free' pages in `_DOC.UDB`
-- `NAME_DOC.UDB`: (  64 byte pages) Set of document pages
+- `NAME_IDX.MDB`: (1016 byte pages, 63 links-per-page) Index nodes that map `Index` to a `PagePtr` in `_DOC.MDB`
+- `NAME_FRE.MDB`: (1016 byte pages) List of 'free' pages in `_DOC.MDB`
+- `NAME_DOC.MDB`: (  64 byte pages) Set of document pages
 
 A valid database needs at least one page in each file, for a minimum of 2104 bytes.
 A reasonable minimum size for a database is 100kb
 
 All Files are a list of fixed size 'pages'; each file has a different layout for each page. `PagePtr` are **SInt32**. Negative page numbers are invalid, top byte should be 0x00 (Up to 16'777'215 pages possible, 1GiB upper limit for data per `Type`).
 
-All pages in `IDX.UDB` and `DOC.UDB` end with a CRC32 checksum, which includes all bytes and headers.
+All pages in `IDX.MDB` and `DOC.MDB` end with a CRC32 checksum, which includes all bytes and headers.
 
 Most pages are Copy-on-Write: when changing existing data,
 a new page will be written with an updated version and flushed.
 After the new page is in place, links will be updated to the new version:
-- `DOC.UDB` changes are linked from `IDX.UDB`
-- `IDX.UDB` changes are linked from the first bytes of `IDX.UDB` (and cached in memory when open)
-- `FRE.UDB` changes are made in-place
+- `DOC.MDB` changes are linked from `IDX.MDB`
+- `IDX.MDB` changes are linked from the first bytes of `IDX.MDB` (and cached in memory when open)
+- `FRE.MDB` changes are made in-place
 
-Expired pages (replaced by new ones) are then placed in the `FRE.UDB` list.
+Expired pages (replaced by new ones) are then placed in the `FRE.MDB` list.
 When a new page is required, the free list is checked before adding any new pages.
 
 New pages should be written in batches and added to the free list.
 
-### IDX.UDB
+### IDX.MDB
 
 Index file pages are B-Trees of `Index` numbers.
 
@@ -150,9 +150,9 @@ search again until item is found link `L1`/`L2` are both invalid.
 
 This should require fewer reads on larger databases, but will use more pages for index data.
 
-### FRE.UDB
+### FRE.MDB
 
-Each page is a simple list of indexes into `DOC.UDB` where the page has been deleted
+Each page is a simple list of indexes into `DOC.MDB` where the page has been deleted
 or has been replaced by newer versions. Reclaiming pages should be done last-valid-page first,
 and the page slot updated with `-1` value.
 Bit map:
@@ -162,9 +162,9 @@ Bit map:
     Foot: [32:CRC32]
 ```
 
-### DOC.UDB
+### DOC.MDB
 
-Each page is a chunk of a document. `IDX.UDB` points to the **END** of a document,
+Each page is a chunk of a document. `IDX.MDB` points to the **END** of a document,
 and the page links point to earlier parts of the document. When a page is reached
 where both `L1` and `L2` are invalid, this is the start of the document.
 

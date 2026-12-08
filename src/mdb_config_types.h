@@ -23,6 +23,14 @@ typedef void* (*mdb_OpenFile_t)(const char* filename);
  */
 typedef void (*mdb_CloseFile_t)(void** file);
 
+
+/** Read the size of a file, in bytes
+ * @param file pointer to file type as returned by <c>mdb_OpenFile</c>
+ *
+ * @remark MicroDb will grow files by multiples of the page size (64 bytes or 1020 bytes)
+ */
+typedef int32_t (*mdb_FileSize_t)(void* file);
+
 /**
  * Read data from a file.
  *
@@ -32,7 +40,7 @@ typedef void (*mdb_CloseFile_t)(void** file);
  * @param bufLength maximum number of bytes to read (must be LTE buffer size)
  * @returns actual number of bytes read. Gives <c>-1</c> on error.
  *
- * @remark MicroDb will normally read a whole page at a time (32 bytes or 1024 bytes)
+ * @remark MicroDb will normally read a whole page at a time (64 bytes or 1020 bytes)
  */
 typedef int32_t (*mdb_Read_t)(void* file, uint32_t position, uint8_t* buffer, int32_t bufLength);
 
