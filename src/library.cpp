@@ -378,11 +378,13 @@ static uint32_t rawCrc32(void* data, const size_t length) {
     return crc32_finish(&crc);
 }
 
+/** Check data CRC32 */
 static bool isIndexPageValid(mdbIndexPage_t* page) {
     let expected = rawCrc32(page, sizeof(mdbIndexPage_t));
     return page->CRC32 == expected;
 }
 
+/** Check data CRC32 */
 static bool isFreePageValid(mdbFreePage_t* page) {
     let expected = rawCrc32(page, sizeof(mdbFreePage_t));
     return page->CRC32 == expected;
@@ -395,10 +397,12 @@ static bool isFirstDataPage(void* page) {
     return (bytes[0] & FirstPageMarker) == FirstPageMarker;
 }
 
+/** Check data CRC32 */
 static bool isDataLinkPageValid(mdbDataLinkPage_t* page) {
     let expected = rawCrc32(page, sizeof(mdbDataLinkPage_t));
     return page->CRC32 == expected;
 }
+/** Check data CRC32 */
 static bool isDataFirstPageValid(mdbDataFirstPage_t* page) {
     let expected = rawCrc32(page, sizeof(mdbDataFirstPage_t));
     return page->CRC32 == expected;
@@ -419,6 +423,190 @@ static void setDataFirstPageCrc32(mdbDataFirstPage_t* page) {
 /** Update the CRC32 value for an index page */
 static void setDataLinkPageCrc32(mdbDataLinkPage_t* page) {
     page->CRC32 = rawCrc32(page, sizeof(mdbDataLinkPage_t));
+}
+
+/** Read index page from storage. Checks size and CRC32.
+ * @param session active database session
+ * @param page allocated page to copy into
+ * @param position page position to read from
+ * @returns <c>true</c> on success, <c>false</c> on any kind of failure
+ */
+static bool tryReadIndexPage(const mdbSession_t* session, mdbIndexPage_t* page, const PagePointer_t position) {
+    if (null(session) || null(session->indexFile)) return false;
+
+    constexpr auto pageSize = sizeof(mdbIndexPage_t);
+    let offset = position * pageSize;
+    let read = session->store->read(session->indexFile, offset, reinterpret_cast<uint8_t *>(page), pageSize);
+    if (read < pageSize) {
+        mLOG("Index file was truncated at %llx.", offset)
+        return false;
+    }
+
+    // Error if page is corrupt
+    if (!isIndexPageValid(page)) {
+        mLOG("Found corrupt index page at position %llx.", offset)
+        return false;
+    }
+
+    return true;
+}
+
+/** Read free-list page from storage. Checks size and CRC32.
+ * @param session active database session
+ * @param page allocated page to copy into
+ * @param position page position to read from
+ * @returns <c>true</c> on success, <c>false</c> on any kind of failure
+ */
+static bool tryReadFreePage(const mdbSession_t* session, mdbFreePage_t* page, const PagePointer_t position) {
+    if (null(session) || null(session->freeFile)) return false;
+
+    constexpr auto pageSize = sizeof(mdbFreePage_t);
+    let offset = position * pageSize;
+    let read = session->store->read(session->freeFile, offset, reinterpret_cast<uint8_t *>(page), pageSize);
+    if (read < pageSize) {
+        mLOG("Free file was truncated at %llx.", offset)
+        return false;
+    }
+
+    // Error if page is corrupt
+    if (!isFreePageValid(page)) {
+        mLOG("Found corrupt free page at position %llx.", offset)
+        return false;
+    }
+
+    return true;
+}
+
+/** Read data link page from storage. Checks size and CRC32.
+ * @param session active database session
+ * @param page allocated page to copy into
+ * @param position page position to read from
+ * @returns <c>true</c> on success, <c>false</c> on any kind of failure
+ */
+static bool tryReadDataLinkPage(const mdbSession_t* session, mdbDataLinkPage_t* page, const PagePointer_t position) {
+    if (null(session) || null(session->dataFile)) return false;
+
+    constexpr auto pageSize = sizeof(mdbDataLinkPage_t);
+    let offset = position * pageSize;
+    let read = session->store->read(session->dataFile, offset, reinterpret_cast<uint8_t *>(page), pageSize);
+    if (read < pageSize) {
+        mLOG("Data file was truncated at %llx.", offset)
+        return false;
+    }
+
+    // Error if page is corrupt
+    if (!isDataLinkPageValid(page)) {
+        mLOG("Found corrupt data page at position %llx.", offset)
+        return false;
+    }
+
+    return true;
+}
+
+/** Read data first page from storage. Checks size and CRC32.
+ * @param session active database session
+ * @param page allocated page to copy into
+ * @param position page position to read from
+ * @returns <c>true</c> on success, <c>false</c> on any kind of failure
+ */
+static bool tryReadDataFirstPage(const mdbSession_t* session, mdbDataFirstPage_t* page, const PagePointer_t position) {
+    if (null(session) || null(session->dataFile)) return false;
+
+    constexpr auto pageSize = sizeof(mdbDataFirstPage_t);
+    let offset = position * pageSize;
+    let read = session->store->read(session->dataFile, offset, reinterpret_cast<uint8_t *>(page), pageSize);
+    if (read < pageSize) {
+        mLOG("Data file was truncated at %llx.", offset)
+        return false;
+    }
+
+    // Error if page is corrupt
+    if (!isDataFirstPageValid(page)) {
+        mLOG("Found corrupt data page at position %llx.", offset)
+        return false;
+    }
+
+    return true;
+}
+
+/** Write index page. Updates CRC32 and checks size
+ * @param session active database session
+ * @param page data to write to file
+ * @param position page position in file
+ * @returns <c>true</c> on success, <c>false</c> on any error
+ */
+static bool tryWriteIndexPage(const mdbSession_t* session, mdbIndexPage_t* page, const PagePointer_t position) {
+    if (null(session) || null(session->indexFile)) return false;
+
+    constexpr auto pageSize = sizeof(mdbIndexPage_t);
+    setIndexPageCrc32(page);
+    let offset = position * pageSize;
+    let wrote = session->store->write(session->indexFile, offset, reinterpret_cast<uint8_t *>(page), pageSize);
+    if (wrote < pageSize) {
+        mLOG("Failed to write to index file")
+        return false;
+    }
+    return true;
+}
+
+/** Write free-list page. Updates CRC32 and checks size
+ * @param session active database session
+ * @param page data to write to file
+ * @param position page position in file
+ * @returns <c>true</c> on success, <c>false</c> on any error
+ */
+static bool tryWriteFreePage(const mdbSession_t* session, mdbFreePage_t* page, const PagePointer_t position) {
+    if (null(session) || null(session->freeFile)) return false;
+
+    constexpr auto pageSize = sizeof(mdbFreePage_t);
+    setFreePageCrc32(page);
+    let offset = position * pageSize;
+    let wrote = session->store->write(session->freeFile, offset, reinterpret_cast<uint8_t *>(page), pageSize);
+    if (wrote < pageSize) {
+        mLOG("Failed to write to free file")
+        return false;
+    }
+    return true;
+}
+
+/** Write data page. Updates CRC32 and checks size
+ * @param session active database session
+ * @param page data to write to file
+ * @param position page position in file
+ * @returns <c>true</c> on success, <c>false</c> on any error
+ */
+static bool tryWriteDataLinkPage(const mdbSession_t* session, mdbDataLinkPage_t* page, const PagePointer_t position) {
+    if (null(session) || null(session->dataFile)) return false;
+
+    constexpr auto pageSize = sizeof(mdbDataLinkPage_t);
+    setDataLinkPageCrc32(page);
+    let offset = position * pageSize;
+    let wrote = session->store->write(session->dataFile, offset, reinterpret_cast<uint8_t *>(page), pageSize);
+    if (wrote < pageSize) {
+        mLOG("Failed to write to data file")
+        return false;
+    }
+    return true;
+}
+
+/** Write data page. Updates CRC32 and checks size
+ * @param session active database session
+ * @param page data to write to file
+ * @param position page position in file
+ * @returns <c>true</c> on success, <c>false</c> on any error
+ */
+static bool tryWriteDataFirstPage(const mdbSession_t* session, mdbDataFirstPage_t* page, const PagePointer_t position) {
+    if (null(session) || null(session->dataFile)) return false;
+
+    constexpr auto pageSize = sizeof(mdbDataFirstPage_t);
+    setDataFirstPageCrc32(page);
+    let offset = position * pageSize;
+    let wrote = session->store->write(session->dataFile, offset, reinterpret_cast<uint8_t *>(page), pageSize);
+    if (wrote < pageSize) {
+        mLOG("Failed to write to data file")
+        return false;
+    }
+    return true;
 }
 
 /** Try to open the cache file if not already open.
@@ -471,11 +659,13 @@ static bool tryWakeIndex(mdbSession_t* session) {
 
     if (read < 8 || (links[0] != 0xFF && links[4] != 0xFF)) {
         mLOG("File '%s' is empty, will fill with empty index page", name)
+
         auto page = NEW(mdbIndexPage_t);
         if (null(page)) {
             mLOG("Failed to create new index page")
             return false;
         }
+
         for (auto & [Key, Link] : page->Data) {
             Key = 0;
             Link.L1 = InvalidLinkMarker;
@@ -485,14 +675,12 @@ static bool tryWakeIndex(mdbSession_t* session) {
             L1 = InvalidLinkMarker;
             L2 = InvalidLinkMarker;
         }
-        setIndexPageCrc32(page);
 
-        constexpr size_t expectedLength = sizeof(mdbIndexPage_t);
-        let written = session->store->write(session->indexFile, 0, reinterpret_cast<const uint8_t*>(page), expectedLength);
+        let ok = tryWriteIndexPage(session, page, 0);
 
         FREE(&page)
 
-        if (written < expectedLength) {
+        if (!ok) {
             mLOG("Failed to write new index page")
             return false;
         }
@@ -548,12 +736,11 @@ static bool tryWakeFreeList(mdbSession_t* session) {
         }
         setFreePageCrc32(page);
 
-        constexpr size_t expectedLength = sizeof(mdbFreePage_t);
-        let written = session->store->write(session->indexFile, 0, reinterpret_cast<const uint8_t*>(page), expectedLength);
+        let ok = tryWriteFreePage(session, page, 0);
 
         FREE(&page)
 
-        if (written < expectedLength) {
+        if (!ok) {
             mLOG("Failed to write new free page")
             return false;
         }
@@ -607,7 +794,7 @@ static bool writeFirstPageDataToStorageInternal(const mdbSession_t* session, con
     mdbDataFirstPage_t* pageBuffer,
     const char* buffer, size_t* cursor, size_t* remaining) {
 
-    // copy data into page
+    // range checks
     auto dataThisPage = *remaining;
     if (dataThisPage > mdbDataFirstPage_t::BodyBytes) dataThisPage = mdbDataFirstPage_t::BodyBytes;
     if (dataThisPage > PageLengthMask) {
@@ -615,19 +802,15 @@ static bool writeFirstPageDataToStorageInternal(const mdbSession_t* session, con
         return false;
     }
 
+    // copy data into page
     pageBuffer->LengthHeader = FirstPageMarker | (dataThisPage & PageLengthMask);
     auto cur = *cursor;
     for (int32_t i = 0; i < dataThisPage; ++i) {
         pageBuffer->Body[i] = buffer[cur++];
     }
-    setDataFirstPageCrc32(pageBuffer);
 
     // Write page to storage
-    constexpr auto pageSize = sizeof(mdbDataFirstPage_t);
-    let startPageByte = targetDataPagePtr * pageSize;
-    let actual = session->store->write(session->dataFile, startPageByte, reinterpret_cast<const uint8_t*>(pageBuffer), pageSize);
-
-    if (actual < pageSize) {
+    if (!tryWriteDataFirstPage(session, pageBuffer, targetDataPagePtr)) {
         mLOG("Failed to write data page")
         return false;
     }
@@ -636,6 +819,7 @@ static bool writeFirstPageDataToStorageInternal(const mdbSession_t* session, con
     *remaining -= dataThisPage;
     return true;
 }
+
 /** Internal to <c>writeDataToStorage()</c>
  *
  * @param session an active database session
@@ -650,7 +834,7 @@ static bool writeLinkPageDataToStorageInternal(const mdbSession_t* session, cons
     mdbDataLinkPage_t* pageBuffer,
     const char* buffer, size_t* cursor, size_t* remaining) {
 
-    // copy data into page
+    // range checks
     auto dataThisPage = *remaining;
     if (dataThisPage > mdbDataLinkPage_t::BodyBytes) dataThisPage = mdbDataLinkPage_t::BodyBytes;
     if (dataThisPage > PageLengthMask) {
@@ -658,6 +842,7 @@ static bool writeLinkPageDataToStorageInternal(const mdbSession_t* session, cons
         return false;
     }
 
+    // copy data into page
     pageBuffer->LengthHeader = dataThisPage & PageLengthMask;
     pageBuffer->PreviousData.L1 = backLinkPagePtr;
     pageBuffer->PreviousData.L2 = InvalidLinkMarker;
@@ -668,11 +853,7 @@ static bool writeLinkPageDataToStorageInternal(const mdbSession_t* session, cons
     setDataLinkPageCrc32(pageBuffer);
 
     // Write page to storage
-    constexpr auto pageSize = sizeof(mdbDataLinkPage_t);
-    let startPageByte = targetDataPagePtr * pageSize;
-    let actual = session->store->write(session->dataFile, startPageByte, reinterpret_cast<const uint8_t*>(pageBuffer), pageSize);
-
-    if (actual < pageSize) {
+    if (!tryWriteDataLinkPage(session, pageBuffer, targetDataPagePtr)) {
         mLOG("Failed to write data page")
         return false;
     }
@@ -692,7 +873,9 @@ static bool writeLinkPageDataToStorageInternal(const mdbSession_t* session, cons
  * @param remaining length of data still to be written. This will be decremented by data written
  * @returns <c>true</c> on success, <c>false</c> on error
  */
-static bool writeDataToStorage(mdbSession_t* session, const bool isFirstPage, PagePointer_t targetDataPagePtr, PagePointer_t backLinkPagePtr, const char* buffer, size_t* cursor, size_t* remaining) {
+static bool writeDataToStorage(
+    const mdbSession_t* session, const bool isFirstPage, const PagePointer_t targetDataPagePtr, const PagePointer_t backLinkPagePtr,
+    const char* buffer, size_t* cursor, size_t* remaining) {
     if (null(session) || null(buffer) || null(cursor) || null(remaining)) return false;
 
     if ((*remaining) < 1) return false;
@@ -764,7 +947,7 @@ static bool tryAllocatePageBatchInternal(mdbSession_t* session, mdbDataFirstPage
 
     if (!null(firstDataPage)) *firstDataPage = startPageByte / pageSize;
 
-    // Write the page multiple times
+    // Write the page multiple times (expands the storage file; does not need valid page data)
     for (int32_t i = 0; i < dataPagesRequired; ++i) {
         let actual = session->store->write(session->dataFile, startPageByte, reinterpret_cast<const uint8_t*>(pageBuffer), pageSize);
         if (actual != pageSize) {
@@ -885,16 +1068,8 @@ static bool searchIndexForKeyInternal(
         constexpr uint32_t bufLength = sizeof(mdbIndexPage_t);
 
         // Read the page we're pointing at
-        let position = currentPage * sizeof(mdbIndexPage_t);
-        let read = session->store->read(file, position, reinterpret_cast<uint8_t *>(pageBuffer), bufLength);
-        if (read < bufLength) {
-            mLOG("File was truncated at %llx.", position)
-            return false;
-        }
-
-        // Error if page is corrupt
-        if (!isIndexPageValid(pageBuffer)) {
-            mLOG("Found corrupt page at position %llx.", position)
+        if (!tryReadIndexPage(session, pageBuffer, currentPage)){
+            mLOG("File was truncated")
             return false;
         }
 
@@ -1025,16 +1200,8 @@ static bool tryFindFreeDataPageInternal(
         constexpr uint32_t bufLength = sizeof(mdbFreePage_t);
 
         // Read the page we're pointing at
-        let position = currentPage * sizeof(mdbFreePage_t);
-        let read = session->store->read(session->freeFile, position, reinterpret_cast<uint8_t *>(pageBuffer), bufLength);
-        if (read < bufLength) {
-            mLOG("File was truncated at %llx.", position)
-            return false;
-        }
-
-        // Error if page is corrupt
-        if (!isFreePageValid(pageBuffer)) {
-            mLOG("Found corrupt page at position %llx.", position)
+        if (!tryReadFreePage(session, pageBuffer, currentPage)){
+            mLOG("File was truncated")
             return false;
         }
 
@@ -1083,16 +1250,8 @@ static bool markDocumentUnfreeInternal(const mdbSession_t* session, const PagePo
             constexpr uint32_t freePageSize = sizeof(mdbFreePage_t);
 
             // Read the page we're pointing at
-            let freeFilePosition = freePagePtr * sizeof(mdbFreePage_t);
-            let read = session->store->read(session->freeFile, freeFilePosition, reinterpret_cast<uint8_t *>(freePageBuffer), freePageSize);
-            if (read < freePageSize) {
-                mLOG("Free file was truncated at %llx.", freeFilePosition)
-                return false;
-            }
-
-            // Error if page is corrupt
-            if (!isFreePageValid(freePageBuffer)) {
-                mLOG("Found corrupt page at position %llx.", freeFilePosition)
+            if (!tryReadFreePage(session, freePageBuffer, freePagePtr)){
+                mLOG("Free file was truncated")
                 return false;
             }
 
@@ -1103,10 +1262,7 @@ static bool markDocumentUnfreeInternal(const mdbSession_t* session, const PagePo
                     // Overwrite with invalid link
                     slot = InvalidLinkMarker;
 
-                    // TODO: wrap all page writes with a (ptr, data)=>{setCRC32, write file, check wrote length}=>bool
-                    setFreePageCrc32(freePageBuffer);
-                    let wrote = session->store->write(session->freeFile, freeFilePosition, reinterpret_cast<uint8_t *>(freePageBuffer), freePageSize);
-                    if (wrote < freePageSize) {
+                    if (!tryWriteFreePage(session, freePageBuffer, freePagePtr)) {
                         mLOG("Failed to write to free file")
                         return false;
                     }
@@ -1128,9 +1284,10 @@ static bool markDocumentUnfreeInternal(const mdbSession_t* session, const PagePo
         }
 
         // Read current page, move to next data page if valid
-        // TODO: wrap all page reads with a (ptr, data)=>{read file, check length, check CRC}=>bool
-        let offset = currentDataPage * dataPageSize;
-        session->store->read(session->dataFile, offset, reinterpret_cast<uint8_t*>(dataPageBuffer), dataPageSize);
+        if (!tryReadDataLinkPage(session, dataPageBuffer, currentDataPage)) {
+            mLOG("Failed to read data page at %d", currentDataPage)
+            return false;
+        }
         if (isFirstDataPage(dataPageBuffer)) {
             currentDataPage = InvalidLinkMarker;
         } else {
@@ -1223,11 +1380,11 @@ static bool tryWriteNewFreePage(mdbSession_t* session, mdbFreePage_t* pageBuffer
         mLOG("Fixed file alignment")
     }
 
-    if (!null(newPage)) *newPage = startPageByte / pageSize;
+    let newPagePtr = startPageByte / pageSize;
+    if (!null(newPage)) *newPage = newPagePtr;
 
     // Write the page
-    let actual = session->store->write(session->freeFile, startPageByte, reinterpret_cast<const uint8_t *>(pageBuffer), pageSize);
-    if (actual != pageSize) {
+    if (!tryWriteFreePage(session, pageBuffer, newPagePtr)) {
         mLOG("Failed to allocate all pages")
         return false;
     }
@@ -1260,16 +1417,8 @@ static bool tryWriteFreeListRangeInternal(mdbSession_t* session, const PagePoint
         constexpr uint32_t bufLength = sizeof(mdbFreePage_t);
 
         // Read the page we're pointing at
-        let position = currentPage * sizeof(mdbFreePage_t);
-        let read = session->store->read(freeFile, position, reinterpret_cast<uint8_t *>(pageBuffer), bufLength);
-        if (read < bufLength) {
-            mLOG("File was truncated at %llx.", position)
-            return false;
-        }
-
-        // Error if page is corrupt
-        if (!isFreePageValid(pageBuffer)) {
-            mLOG("Found corrupt page at position %llx.", position)
+        if (!tryReadFreePage(session, pageBuffer, currentPage)) {
+            mLOG("File was truncated")
             return false;
         }
 
@@ -1282,9 +1431,8 @@ static bool tryWriteFreeListRangeInternal(mdbSession_t* session, const PagePoint
 
         // Write page back to storage if needed
         if (pageIsDirty) {
-            let wrote = session->store->write(freeFile, position, reinterpret_cast<uint8_t *>(pageBuffer), bufLength);
-            if (wrote < bufLength) {
-                mLOG("Failed to update free page (%d vs %d)", wrote, bufLength)
+            if (!tryWriteFreePage(session, pageBuffer, currentPage)) {
+                mLOG("Failed to update free page")
                 return false;
             }
             pageIsDirty = false;
