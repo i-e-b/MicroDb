@@ -985,8 +985,10 @@ static bool tryAllocatePageBatch(mdbSession_t* session, int32_t dataPagesRequire
  * @param page loaded page data
  * @param key key to find
  * @param findEmpty if <c>true</c>, return the first unused slot found in the search
- * @param foundIndexPage [Optional] page pointer to index file for the found item, or the page pointer for the next page to try
- * @param bTreeIndex [Optional] Index of b-tree data where the key was found
+ * @param foundIndexPage [Optional] page pointer to index file for the found item.
+ *                       If no key found, this is the last index page checked.
+ * @param bTreeIndex [Optional] Index of b-tree data where the key was found.
+ *                   If no key found, this is the index of the link-out slot on <c>foundIndexPage</c>
  * @param foundDataPage [Optional] page pointer to data file for the found key
  * @returns <c>true</c> if key or slot is found. If <c>false</c>, <c>foundIndexPage</c> may point to the next index page to search.
  */
@@ -1035,7 +1037,9 @@ static bool searchIndexPageForKeyInternal(
     }
 
     // Not found in this page, try to find the next page to test
-    let nextLink = page->Links[currentIndex - 30]; // 0..31
+    let nextLinkIndex = currentIndex - 30;
+    if (!null(bTreeIndex)) *bTreeIndex = nextLinkIndex;
+    let nextLink = page->Links[nextLinkIndex]; // 0..31
     tryFollowLink(&nextLink, foundIndexPage);
 
     // Key not found on this page
@@ -1045,17 +1049,18 @@ static bool searchIndexPageForKeyInternal(
 /** Internal to <c>searchIndexForKey()</c>
  * Try to find the page and position in the index that matches a given key
  * @param session active DB session
- * @param file index file to search
  * @param pageBuffer working memory (must be allocated)
  * @param key key to find
  * @param findEmpty if <c>true</c>, return the first unused slot found in the search
- * @param foundIndexPage [Optional] page pointer to index file for the found item
- * @param bTreeIndex [Optional] Index of b-tree data where the key was found
+ * @param foundIndexPage [Optional] page pointer to index file for the found item.
+ *                       If no key found, this is the last index page checked.
+ * @param bTreeIndex [Optional] Index of b-tree data where the key was found.
+ *                   If no key found, this is the index of the link-out slot on <c>foundIndexPage</c>
  * @param foundDataPage [Optional] page pointer to data file for the found key
  * @returns <c>true</c> if key or slot is found, <c>false</c> otherwise
  * */
 static bool searchIndexForKeyInternal(
-    const mdbSession_t* session, void* file, mdbIndexPage_t* pageBuffer,
+    const mdbSession_t* session, mdbIndexPage_t* pageBuffer,
     const uint32_t key, const bool findEmpty,
     PagePointer_t* foundIndexPage, int32_t* bTreeIndex, PagePointer_t* foundDataPage
 ) {
@@ -1065,7 +1070,6 @@ static bool searchIndexForKeyInternal(
     PagePointer_t dataPage = InvalidLinkMarker;
 
     while (isValidPointer(currentPage)) {
-        constexpr uint32_t bufLength = sizeof(mdbIndexPage_t);
 
         // Read the page we're pointing at
         if (!tryReadIndexPage(session, pageBuffer, currentPage)){
@@ -1100,8 +1104,10 @@ static bool searchIndexForKeyInternal(
  * @param session active DB session
  * @param key key to search for
  * @param findEmpty if <c>true</c>, return the first unused slot found in the search
- * @param foundIndexPage [Optional] page pointer to index file for the found item
- * @param bTreeIndex [Optional] Index of b-tree data where the key was found
+ * @param foundIndexPage [Optional] page pointer to index file for the found item.
+ *                       If no key found, this is the last index page checked.
+ * @param bTreeIndex [Optional] Index of b-tree data where the key was found.
+ *                   If no key found, this is the index of the link-out slot on <c>foundIndexPage</c>
  * @param foundDataPage [Optional] page pointer to data file for the found key
  * @returns <c>true</c> if the key or slot was found, <c>false</c> otherwise
  */
@@ -1118,15 +1124,15 @@ static bool searchIndexForKey(
     bool found = false;
     if (!null(session->cacheFile)) {
         found = searchIndexForKeyInternal(
-            session, session->cacheFile, pageBuffer,
-            key, findEmpty,
-            foundIndexPage, bTreeIndex, foundDataPage);
+            session, pageBuffer, key,
+            findEmpty, foundIndexPage,
+            bTreeIndex, foundDataPage);
     }
     if (!found && !session->cacheIsComplete) {
         found = searchIndexForKeyInternal(
-            session, session->indexFile, pageBuffer,
-            key, findEmpty,
-            foundIndexPage, bTreeIndex, foundDataPage);
+            session, pageBuffer, key,
+            findEmpty, foundIndexPage,
+            bTreeIndex, foundDataPage);
     }
 
     FREE(&pageBuffer)
@@ -1242,12 +1248,10 @@ static bool markDocumentUnfreeInternal(const mdbSession_t* session, const PagePo
 
     // Walk each page to be marked un-free
     while (isValidPointer(currentDataPage)) {
-        constexpr auto dataPageSize = sizeof(mdbDataLinkPage_t);
 
         // Walk each free page
         PagePointer_t freePagePtr = 0; // start at first free page
         while (isValidPointer(freePagePtr)) {
-            constexpr uint32_t freePageSize = sizeof(mdbFreePage_t);
 
             // Read the page we're pointing at
             if (!tryReadFreePage(session, freePageBuffer, freePagePtr)){
@@ -1598,19 +1602,26 @@ bool mdb_overwrite(mdbSession_t* session, uint32_t key, const char* buffer, cons
     PagePointer_t indexPage = InvalidLinkMarker;
     int32_t bTreeIndex = -1;
 
+    int32_t indexSlot;
+    PagePointer_t oldDataPage;
+    if (!searchIndexForKey(session, key, false, &indexPage, &indexSlot, &oldDataPage)) {
+        if (!searchIndexForKey(session, key, true, &indexPage, &indexSlot, &oldDataPage)) {
+            // Write a new index page
+            // Before calling, `indexPage` is the end of the search path,
+            // and `indexSlot` is the link slot (currently invalid)
+            if (!tryWriteNewIndexPage(session, &indexPage, &indexSlot)) {
+                mLOG("Failed to extend index")
+                return false;
+            }
+        }
+    }
+
     // Remove all pages in the document from the free list
     markDocumentUnfree(session, endDataPage);
 
     // Note: If we crash between here and updating the index, we will leak data pages.
     //       We could use `StaleLinkMarker` in the free list to fix this.
 
-    int32_t indexSlot;
-    PagePointer_t oldDataPage;
-    if (!searchIndexForKey(session, key, false, &indexPage, &indexSlot, &oldDataPage)) {
-        if (!searchIndexForKey(session, key, true, &indexPage, &indexSlot, &oldDataPage)) {
-            // TODO: Write a new index page
-        }
-    }
 
     /*if (isValidPointer(/from existing index/)) {
         // TODO: update index, remember to write cache AND storage
