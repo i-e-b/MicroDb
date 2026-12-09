@@ -17,8 +17,8 @@ constexpr uint32_t InvalidLinkMarker = 0xFF000000; //!< Marker for invalid links
 constexpr uint32_t StaleLinkMarker   = 0xC3000000; //!< Marker for invalid links
 constexpr uint32_t LinkPointerMask   = 0x00FFffFF; //!< Mask for link pointer (16 million page limit)
 
-constexpr uint8_t FirstPageMarker = 0xE0; //!< Marker for first page in document (<c>mdbDataFirstPage_t</c>)
-constexpr uint8_t PageLengthMask  = 0x1F; //!< Mask for length of data in page
+constexpr uint8_t FirstPageMarker = 0xC0; //!< Marker for first page in document (top 2 bits, for <c>mdbDataFirstPage_t</c>)
+constexpr uint8_t PageLengthMask  = 0x3F; //!< Mask for length of data in page (0..63)
 
 constexpr uint32_t HalfKey = 0x7FffFFff; //!< Half the range of keys (implicit first item in first index page)
 
@@ -392,9 +392,17 @@ static bool isFreePageValid(mdbFreePage_t* page) {
 static void setIndexPageCrc32(mdbIndexPage_t* page) {
     page->CRC32 = rawCrc32(page, sizeof(mdbIndexPage_t));
 }
-/** Update the CRC32 value for an index page */
+/** Update the CRC32 value for a free list page */
 static void setFreePageCrc32(mdbFreePage_t* page) {
     page->CRC32 = rawCrc32(page, sizeof(mdbFreePage_t));
+}
+/** Update the CRC32 value for an index page */
+static void setDataFirstPageCrc32(mdbDataFirstPage_t* page) {
+    page->CRC32 = rawCrc32(page, sizeof(mdbDataFirstPage_t));
+}
+/** Update the CRC32 value for an index page */
+static void setDataLinkPageCrc32(mdbDataLinkPage_t* page) {
+    page->CRC32 = rawCrc32(page, sizeof(mdbDataLinkPage_t));
 }
 
 /** Try to open the cache file if not already open.
@@ -567,6 +575,125 @@ static bool tryWakeDataFile(mdbSession_t* session) {
     mLOG("Opened file '%s'", name)
 
     return true;
+}
+
+/** Internal to <c>writeDataToStorage()</c>
+ *
+ * @param session an active database session
+ * @param targetDataPagePtr page in data file to write into
+ * @param pageBuffer allocated memory for reading and writing page
+ * @param buffer data to write into pages
+ * @param cursor position in <c>buffer</c> to start reading. This will be advanced by data written
+ * @param remaining length of data still to be written. This will be decremented by data written
+ * @returns <c>true</c> on success, <c>false</c> on error
+ */
+static bool writeFirstPageDataToStorageInternal(const mdbSession_t* session, const PagePointer_t targetDataPagePtr,
+    mdbDataFirstPage_t* pageBuffer,
+    const char* buffer, size_t* cursor, size_t* remaining) {
+
+    // copy data into page
+    auto dataThisPage = *remaining;
+    if (dataThisPage > mdbDataFirstPage_t::BodyBytes) dataThisPage = mdbDataFirstPage_t::BodyBytes;
+    if (dataThisPage > PageLengthMask) {
+        mLOG("Data length mask logic is wrong!")
+        return false;
+    }
+
+    pageBuffer->LengthHeader = FirstPageMarker | (dataThisPage & PageLengthMask);
+    auto cur = *cursor;
+    for (int32_t i = 0; i < dataThisPage; ++i) {
+        pageBuffer->Body[i] = buffer[cur++];
+    }
+    setDataFirstPageCrc32(pageBuffer);
+
+    // Write page to storage
+    constexpr auto pageSize = sizeof(mdbDataFirstPage_t);
+    let startPageByte = targetDataPagePtr * pageSize;
+    let actual = session->store->write(session->dataFile, startPageByte, reinterpret_cast<const uint8_t*>(pageBuffer), pageSize);
+
+    if (actual < pageSize) {
+        mLOG("Failed to write data page")
+        return false;
+    }
+
+    *cursor = cur;
+    *remaining -= dataThisPage;
+    return true;
+}
+/** Internal to <c>writeDataToStorage()</c>
+ *
+ * @param session an active database session
+ * @param targetDataPagePtr page in data file to write into
+ * @param pageBuffer allocated memory for reading and writing page
+ * @param buffer data to write into pages
+ * @param cursor position in <c>buffer</c> to start reading. This will be advanced by data written
+ * @param remaining length of data still to be written. This will be decremented by data written
+ * @returns <c>true</c> on success, <c>false</c> on error
+ */
+static bool writeLinkPageDataToStorageInternal(const mdbSession_t* session, const PagePointer_t targetDataPagePtr, PagePointer_t backLinkPagePtr,
+    mdbDataLinkPage_t* pageBuffer,
+    const char* buffer, size_t* cursor, size_t* remaining) {
+
+    // copy data into page
+    auto dataThisPage = *remaining;
+    if (dataThisPage > mdbDataLinkPage_t::BodyBytes) dataThisPage = mdbDataLinkPage_t::BodyBytes;
+    if (dataThisPage > PageLengthMask) {
+        mLOG("Data length mask logic is wrong!")
+        return false;
+    }
+
+    pageBuffer->LengthHeader = dataThisPage & PageLengthMask;
+    pageBuffer->PreviousData.L1 = backLinkPagePtr;
+    pageBuffer->PreviousData.L2 = InvalidLinkMarker;
+    auto cur = *cursor;
+    for (int32_t i = 0; i < dataThisPage; ++i) {
+        pageBuffer->Body[i] = buffer[cur++];
+    }
+    setDataLinkPageCrc32(pageBuffer);
+
+    // Write page to storage
+    constexpr auto pageSize = sizeof(mdbDataLinkPage_t);
+    let startPageByte = targetDataPagePtr * pageSize;
+    let actual = session->store->write(session->dataFile, startPageByte, reinterpret_cast<const uint8_t*>(pageBuffer), pageSize);
+
+    if (actual < pageSize) {
+        mLOG("Failed to write data page")
+        return false;
+    }
+
+    *cursor = cur;
+    *remaining -= dataThisPage;
+    return true;
+}
+
+/** Write data into an existing page into the data storage file
+ * @param session an active database session
+ * @param isFirstPage if <c>true</c>, this is the first page in a chain (back link is ignored). Otherwise this is a subsequent page
+ * @param targetDataPagePtr page in data file to write into
+ * @param backLinkPagePtr link to earlier data page, if any
+ * @param buffer data to write into pages
+ * @param cursor position in <c>buffer</c> to start reading. This will be advanced by data written
+ * @param remaining length of data still to be written. This will be decremented by data written
+ * @returns <c>true</c> on success, <c>false</c> on error
+ */
+static bool writeDataToStorage(mdbSession_t* session, const bool isFirstPage, PagePointer_t targetDataPagePtr, PagePointer_t backLinkPagePtr, const char* buffer, size_t* cursor, size_t* remaining) {
+    if (null(session) || null(buffer) || null(cursor) || null(remaining)) return false;
+
+    if ((*remaining) < 1) return false;
+
+    if (isFirstPage) {
+        auto pageBuffer = NEW(mdbDataFirstPage_t);
+        if (null(pageBuffer)) return false;
+        let result = writeFirstPageDataToStorageInternal(session, targetDataPagePtr, pageBuffer, buffer, cursor, remaining);
+        FREE(&pageBuffer)
+        return result;
+    } else {
+        auto pageBuffer = NEW(mdbDataLinkPage_t);
+        if (null(pageBuffer)) return false;
+        let result = writeLinkPageDataToStorageInternal(session, targetDataPagePtr, backLinkPagePtr, pageBuffer, buffer, cursor, remaining);
+        FREE(&pageBuffer)
+        return result;
+    }
 }
 
 /**
@@ -1137,6 +1264,7 @@ size_t mdb_read(const mdbSession_t* session, uint32_t key, size_t offset, char* 
     return -1;
 }
 
+
 /** Write a document, deleting any existing data
  * @param session a valid MicroDb session (with Type name)
  * @param key a key to write data for
@@ -1163,11 +1291,11 @@ bool mdb_overwrite(mdbSession_t* session, uint32_t key, const char* buffer, cons
 
     // To save allocated memory, we will get new pages and fill them one-by-one.
 
-    bool firstPage = true;
+    bool isFirstPage = true;
     size_t remaining = size;
     size_t cursor = 0;
-    PagePointer_t prevDataPage = InvalidLinkMarker;
-    PagePointer_t targetDataPage = InvalidLinkMarker;
+    PagePointer_t prevDataPagePtr = InvalidLinkMarker;
+    PagePointer_t targetDataPagePtr = InvalidLinkMarker;
 
     if (!tryWakeFreeList(session)) {
         mLOG("Failed to allocate free list!")
@@ -1175,24 +1303,33 @@ bool mdb_overwrite(mdbSession_t* session, uint32_t key, const char* buffer, cons
     }
 
     while (remaining > 0) {
-        if (!tryFindFreeDataPage(session, &targetDataPage, nullptr, nullptr)) { // find a free page
-            // Allocate new pages, return the first one. All pages will be sequential
-            if (!tryAllocatePageBatch(session, dataPagesRequired, &targetDataPage)) {
+        if (dataPagesRequired < 1) {
+            mLOG("Error in page math!")
+            return false;
+        }
+        if (!tryFindFreeDataPage(session, &targetDataPagePtr, nullptr, nullptr)) { // find a free page
+            // Allocate a batch of new data pages, return the first one. All pages will be sequential
+            if (!tryAllocatePageBatch(session, dataPagesRequired, &targetDataPagePtr)) {
                 mLOG("Failed to allocate pages!")
                 return false;
             }
-            // Write pages to free list (targetDataPage..dataPagesRequired)
-            if (!tryWriteFreeListRange(session, targetDataPage, dataPagesRequired)) {
+            // Write a batch of pages to free list (targetDataPage..dataPagesRequired)
+            if (!tryWriteFreeListRange(session, targetDataPagePtr, dataPagesRequired)) {
                 mLOG("Failed to write free pages")
                 return false;
             }
         }
 
-        // Write page, don't remove from free list yet
-        writeDataPage(session, firstPage, targetDataPage, prevDataPage, buffer, &cursor, &remaining);
+        // Write data to page and into storage, advancing pointers. Don't remove from free list yet
+        if (!writeDataToStorage(session, isFirstPage, targetDataPagePtr, prevDataPagePtr, buffer, &cursor, &remaining)) {
+            mLOG("Failed to write data to storage")
+            return false;
+        }
 
+        // Next page should point to the one we just wrote
+        prevDataPagePtr = targetDataPagePtr;
         dataPagesRequired--;
-        firstPage = false;
+        isFirstPage = false;
     }
 
     PagePointer_t indexPage = InvalidLinkMarker;
@@ -1205,7 +1342,7 @@ bool mdb_overwrite(mdbSession_t* session, uint32_t key, const char* buffer, cons
     PagePointer_t oldDataPage;
     if (!searchIndexForKey(session, key, false, &indexPage, &indexSlot, &oldDataPage)) {
         if (!searchIndexForKey(session, key, true, &indexPage, &indexSlot, &oldDataPage)) {
-            //
+            // TODO: Write a new index page
         }
     }
 
