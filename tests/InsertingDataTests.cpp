@@ -61,6 +61,7 @@ static int32_t fakeWrite(void* file, uint32_t position, const uint8_t* buffer, i
 // ReSharper restore CppParameterNeverUsed
 #pragma endregion "Fakes"
 
+
 TEST(InitialTests, Can_write_a_small_document) {
     mLOG("Alloc Balance: %d", Debug_AllocationBalance)
 

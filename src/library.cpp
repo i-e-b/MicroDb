@@ -388,6 +388,22 @@ static bool isFreePageValid(mdbFreePage_t* page) {
     return page->CRC32 == expected;
 }
 
+static bool isFirstDataPage(void* page) {
+    if (null(page)) return false;
+
+    let bytes = static_cast<uint8_t*>(page);
+    return (bytes[0] & FirstPageMarker) == FirstPageMarker;
+}
+
+static bool isDataLinkPageValid(mdbDataLinkPage_t* page) {
+    let expected = rawCrc32(page, sizeof(mdbDataLinkPage_t));
+    return page->CRC32 == expected;
+}
+static bool isDataFirstPageValid(mdbDataFirstPage_t* page) {
+    let expected = rawCrc32(page, sizeof(mdbDataFirstPage_t));
+    return page->CRC32 == expected;
+}
+
 /** Update the CRC32 value for an index page */
 static void setIndexPageCrc32(mdbIndexPage_t* page) {
     page->CRC32 = rawCrc32(page, sizeof(mdbIndexPage_t));
@@ -990,7 +1006,6 @@ static bool tryWriteEntryToFreePage(mdbFreePage_t* page, const PagePointer_t lin
 
 /** Scan the free list looking for an available free data page
  * @param session active DB session
- * @param freeFile file to read free pages from
  * @param pageBuffer working memory (must be allocated)
  * @param foundDataPage [Optional] page pointer to data file for the found page
  * @param sourceFreePage [Optional] page pointer in free-list file where the free slot was found
@@ -998,7 +1013,7 @@ static bool tryWriteEntryToFreePage(mdbFreePage_t* page, const PagePointer_t lin
  * @returns <c>true</c> if a free page was found, <c>false</c> if all pages are allocated.
  */
 static bool tryFindFreeDataPageInternal(
-    const mdbSession_t* session, void* freeFile, mdbFreePage_t* pageBuffer,
+    const mdbSession_t* session, mdbFreePage_t* pageBuffer,
     PagePointer_t* foundDataPage, PagePointer_t* sourceFreePage, int32_t* slotIndex
 ) {
     // Start at root page
@@ -1011,7 +1026,7 @@ static bool tryFindFreeDataPageInternal(
 
         // Read the page we're pointing at
         let position = currentPage * sizeof(mdbFreePage_t);
-        let read = session->store->read(freeFile, position, reinterpret_cast<uint8_t *>(pageBuffer), bufLength);
+        let read = session->store->read(session->freeFile, position, reinterpret_cast<uint8_t *>(pageBuffer), bufLength);
         if (read < bufLength) {
             mLOG("File was truncated at %llx.", position)
             return false;
@@ -1045,6 +1060,106 @@ static bool tryFindFreeDataPageInternal(
     return false;
 }
 
+/**
+ *
+ * @param session an active database session
+ * @param endPage last page in the document
+ * @param freePageBuffer allocated buffer
+ * @param dataPageBuffer
+ * @return
+ */
+static bool markDocumentUnfreeInternal(const mdbSession_t* session, const PagePointer_t endPage, mdbFreePage_t* freePageBuffer, mdbDataLinkPage_t* dataPageBuffer) {
+    if (null(session) || null(freePageBuffer) || null(dataPageBuffer)) return false;
+
+    auto currentDataPage = endPage;
+
+    // Walk each page to be marked un-free
+    while (isValidPointer(currentDataPage)) {
+        constexpr auto dataPageSize = sizeof(mdbDataLinkPage_t);
+
+        // Walk each free page
+        PagePointer_t freePagePtr = 0; // start at first free page
+        while (isValidPointer(freePagePtr)) {
+            constexpr uint32_t freePageSize = sizeof(mdbFreePage_t);
+
+            // Read the page we're pointing at
+            let freeFilePosition = freePagePtr * sizeof(mdbFreePage_t);
+            let read = session->store->read(session->freeFile, freeFilePosition, reinterpret_cast<uint8_t *>(freePageBuffer), freePageSize);
+            if (read < freePageSize) {
+                mLOG("Free file was truncated at %llx.", freeFilePosition)
+                return false;
+            }
+
+            // Error if page is corrupt
+            if (!isFreePageValid(freePageBuffer)) {
+                mLOG("Found corrupt page at position %llx.", freeFilePosition)
+                return false;
+            }
+
+            // Scan single page for a match
+            for (auto & slot : freePageBuffer->Pages) {
+                if (isValidPointer(slot) && slot == currentDataPage) {
+                    // Found the free marker for this data page.
+                    // Overwrite with invalid link
+                    slot = InvalidLinkMarker;
+
+                    // TODO: wrap all page writes with a (ptr, data)=>{setCRC32, write file, check wrote length}=>bool
+                    setFreePageCrc32(freePageBuffer);
+                    let wrote = session->store->write(session->freeFile, freeFilePosition, reinterpret_cast<uint8_t *>(freePageBuffer), freePageSize);
+                    if (wrote < freePageSize) {
+                        mLOG("Failed to write to free file")
+                        return false;
+                    }
+                    freePagePtr = InvalidLinkMarker; // break out to next data page
+                    break;
+                }
+            }
+
+            // Try to move to next page if we didn't find target on this page
+            if (isValidPointer(freePagePtr)) {
+                PagePointer_t nextPage = InvalidLinkMarker;
+                if (!tryFollowLink(&freePageBuffer->NextFreePage, &nextPage)
+                    || nextPage == freePagePtr) {
+                    mLOG("Circular link at %x -> %x", freePagePtr, nextPage)
+                    return false;
+                }
+                freePagePtr = nextPage;
+            }
+        }
+
+        // Read current page, move to next data page if valid
+        // TODO: wrap all page reads with a (ptr, data)=>{read file, check length, check CRC}=>bool
+        let offset = currentDataPage * dataPageSize;
+        session->store->read(session->dataFile, offset, reinterpret_cast<uint8_t*>(dataPageBuffer), dataPageSize);
+        if (isFirstDataPage(dataPageBuffer)) {
+            currentDataPage = InvalidLinkMarker;
+        } else {
+            tryFollowLink(&dataPageBuffer->PreviousData, &currentDataPage);
+        }
+    }
+    return true;
+}
+
+/** Walk back through a document and remove its pages from the free list
+ * @param session active database session
+ * @param endPage last page in the document
+ * @returns <c>false</c> if any errors occur
+ */
+static bool markDocumentUnfree(const mdbSession_t* session, const PagePointer_t endPage) {
+    if (null(session)) return false;
+    if (!isValidPointer(endPage)) return false;
+
+    auto freePageBuffer = NEW(mdbFreePage_t);      // to update pages
+    auto dataPageBuffer = NEW(mdbDataLinkPage_t); // to read list of links
+
+    let result = markDocumentUnfreeInternal(session, endPage, freePageBuffer, dataPageBuffer);
+
+    FREE(&dataPageBuffer)
+    FREE(&freePageBuffer)
+
+    return result;
+}
+
 /** Try to find a data page from the free list. Does not change the state of any found page
  * @param session active DB session
  * @param foundDataPage [Optional] page pointer to free page
@@ -1058,7 +1173,7 @@ static bool tryFindFreeDataPage(const mdbSession_t* session, PagePointer_t* foun
     auto pageBuffer = NEW(mdbFreePage_t);
     if (null(pageBuffer)) return false;
 
-    let found = tryFindFreeDataPageInternal(session, session->freeFile, pageBuffer, foundDataPage, sourceFreePage, slotIndex);
+    let found = tryFindFreeDataPageInternal(session, pageBuffer, foundDataPage, sourceFreePage, slotIndex);
 
     FREE(&pageBuffer)
 
@@ -1264,7 +1379,6 @@ size_t mdb_read(const mdbSession_t* session, uint32_t key, size_t offset, char* 
     return -1;
 }
 
-
 /** Write a document, deleting any existing data
  * @param session a valid MicroDb session (with Type name)
  * @param key a key to write data for
@@ -1332,11 +1446,15 @@ bool mdb_overwrite(mdbSession_t* session, uint32_t key, const char* buffer, cons
         isFirstPage = false;
     }
 
+    let endDataPage = prevDataPagePtr;
     PagePointer_t indexPage = InvalidLinkMarker;
     int32_t bTreeIndex = -1;
 
     // Remove all pages in the document from the free list
-    // TODO: markDocumentUnfree(targetDataPage);
+    markDocumentUnfree(session, endDataPage);
+
+    // Note: If we crash between here and updating the index, we will leak data pages.
+    //       We could use `StaleLinkMarker` in the free list to fix this.
 
     int32_t indexSlot;
     PagePointer_t oldDataPage;
