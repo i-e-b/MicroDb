@@ -32,7 +32,7 @@ static int32_t fakeRead(void* file, uint32_t position, uint8_t* buffer, int32_t 
     if (position > 512 KILOBYTES || position > size) return -1;
     auto source = static_cast<uint8_t*>(file);
 
-    uint32_t j = position;
+    uint32_t j = position + 4;
     for (int32_t i = 0; i < bufLength; ++i) {
         if (j >= size) return i; // end of virtual file
         buffer[i] = source[j++];
@@ -43,7 +43,7 @@ static int32_t fakeWrite(void* file, uint32_t position, const uint8_t* buffer, i
     auto size = fakeSize(file);
 
     auto target = static_cast<uint8_t*>(file);
-    uint32_t j = position;
+    uint32_t j = position + 4;
     for (int32_t i = 0; i < bufLength; ++i) {
         if (j > 512 KILOBYTES) return i;
         target[j++] = buffer[i];
@@ -69,19 +69,19 @@ TEST(InitialTests, Can_write_a_small_document) {
     auto store = mdb_configure(100 KILOBYTES, fakeOpen, fakeClose, fakeSize, fakeRead, fakeWrite);
 
     auto session = mdb_createOrOpen("TEST", cache, store);
-    mLOG("Alloc Balance: %d", Debug_AllocationBalance)
+    mLOG("(1) Alloc Balance: %d", Debug_AllocationBalance)
     GTEST_ASSERT_NE(nullptr, session);
 
     auto found = mdb_exists(session, 0xDEADFACE);
-    mLOG("Alloc Balance: %d", Debug_AllocationBalance)
+    mLOG("(2) Alloc Balance: %d", Debug_AllocationBalance)
     GTEST_ASSERT_EQ(false, found);
 
     auto wrote = mdb_overwrite(session, 0xDEADFACE, "This is my data!", 16);
-    mLOG("Alloc Balance: %d", Debug_AllocationBalance)
+    mLOG("(3) Alloc Balance: %d", Debug_AllocationBalance)
     GTEST_ASSERT_EQ(true, wrote);
 
     found = mdb_exists(session, 0xDEADFACE);
-    mLOG("Alloc Balance: %d", Debug_AllocationBalance)
+    mLOG("(4) Alloc Balance: %d", Debug_AllocationBalance)
     GTEST_ASSERT_EQ(true, found);
 
     mdb_freeConfig(&cache);
