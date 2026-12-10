@@ -1,4 +1,6 @@
 
+- [ ] Scramble key values to better distribute in B-tree
+- [ ] Try using hash-function to map across multiple B-trees?
 - [ ] Remove the data-first/data-link distinction, use only one link rather than a pair (means no editing, only overwriting)
 - [ ] Add 'stale' state to free list to prevent crash leaks
 - [ ] Look into corruption recovery schemes:

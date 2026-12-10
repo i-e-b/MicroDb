@@ -20,10 +20,13 @@
 inline int32_t Debug_AllocationBalance = 0;
 
 /** Allocate a new structure, returning pointer */
-#define NEW(type) (Debug_AllocationBalance++, static_cast<type *>(malloc(sizeof(type))));
+#define NEW(type) (Debug_AllocationBalance++, static_cast<type *>(calloc(1, sizeof(type))));
 
-/** Free a structure created with <c>NEW()</c>, and clear the pointer. Call as <c>FREE(&myPtr)</c> */
-#define FREE(hndl) if(hndl != nullptr){Debug_AllocationBalance--; free(*hndl); *hndl = nullptr;}
+/** Allocate a bte array, returning pointer */
+#define ALLOC(size) (Debug_AllocationBalance++, static_cast<uint8_t *>(calloc(1, size)));
+
+/** Free a structure created with <c>NEW()</c> or <c>ALLOC()</c>, and clear the pointer. Call as <c>FREE(&myPtr)</c> */
+#define FREE(handle) if(handle != nullptr){Debug_AllocationBalance--; free(*handle); *handle = nullptr;}
 
 /** Test pointer for null value */
 #define null(ptr) (nullptr == ptr)

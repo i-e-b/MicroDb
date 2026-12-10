@@ -290,6 +290,25 @@ static uint32_t crc32_finish(const uint32_t* crc) {
 
 #pragma region "Internal functions"
 
+/** Self-reversing scatter function to decorrelate sequential integers */
+static uint32_t scramble(uint32_t v) {
+    v ^= 0x1ca7bc5b;
+    v *= 0x1ca7bc5b;
+    v &= 0xffffffff;
+
+    v = ((v >> 1) & 0x55555555) | ((v & 0x55555555) << 1);
+    v = ((v >> 2) & 0x33333333) | ((v & 0x33333333) << 2);
+    v = ((v >> 4) & 0x0f0f0f0f) | ((v & 0x0f0f0f0f) << 4);
+    v = ((v >> 8) & 0x00ff00ff) | ((v & 0x00ff00ff) << 8);
+    v = (v >> 16) | (v << 16);
+    v &= 0xffffffff;
+
+    v *= 0x6b5f13d3;
+    v &= 0xffffffff;
+    v ^= 0x1ca7bc5b;
+    return v;
+}
+
 /** Check a link pair to see if it can be followed.
  * @param link link pair to inspect
  * @param pagePtr [Optional] if the link can be followed, the page pointer is written here
@@ -423,6 +442,177 @@ static void setDataFirstPageCrc32(mdbDataFirstPage_t* page) {
 /** Update the CRC32 value for an index page */
 static void setDataLinkPageCrc32(mdbDataLinkPage_t* page) {
     page->CRC32 = rawCrc32(page, sizeof(mdbDataLinkPage_t));
+}
+
+/** Update a link pair in-place (with minimal data written). This goes through the process described in <c>README.md#updating-links</c>
+ * Note: use <c>offsetof(type, member)</c> to get the offset
+ * @param session active database session
+ * @param file file to update
+ * @param pageToChange page to update (must be a valid link)
+ * @param pageSize size of pages in this file
+ * @param offset offset into page of a <c>mdbLinkPair_t</c> structure
+ * @param newLink new value for the link (this is allowed to be invalid)
+ * @returns <c>true</c> on success.
+ */
+static bool tryUpdateLinkPair(const mdbSession_t* session, void* file,
+    const PagePointer_t pageToChange, const int32_t pageSize, const int32_t offset,
+    const PagePointer_t newLink)
+{
+    if (null(session) || null(file) || offset < 0 || offset > 10 KILOBYTES) return false;
+    if (!isValidPointer(pageToChange) || pageSize < 1 || pageSize > 10 KILOBYTES) return false;
+
+    constexpr auto blockSize = sizeof(mdbLinkPair_t);
+
+    let position = (pageToChange * pageSize) + offset;
+
+    mdbLinkPair_t link = {};
+
+    let read = session->store->read(file, position, reinterpret_cast<uint8_t*>(&link), blockSize);
+    if (read != blockSize) {
+        mLOG("Failed to read original link")
+        return false;
+    }
+
+    if (!isValidPointer(newLink)) {
+        // We want to break the link. Write invalid marker on both, then we're done
+        link.L1 |= InvalidLinkMarker;
+        link.L2 |= InvalidLinkMarker;
+        let wrote = session->store->write(file, position, reinterpret_cast<uint8_t*>(&link), blockSize);
+        return wrote == blockSize;
+    }
+
+    // If we get here, we want to write a valid link.
+    // Determine what state we're in
+    let active1 = (link.L1 & InvalidLinkMarker) == 0;
+    let active2 = (link.L2 & InvalidLinkMarker) == 0;
+
+    let stale1 = (link.L1 & InvalidLinkMarker) == StaleLinkMarker;
+    let stale2 = (link.L2 & InvalidLinkMarker) == StaleLinkMarker;
+
+    // Normal states
+    if (active1) { // L1 is active, switch to L2
+        // Write L2
+        link.L2 = newLink | InvalidLinkMarker;
+        auto total = session->store->write(file, position, reinterpret_cast<uint8_t*>(&link), blockSize);
+        // Stale L1
+        link.L1 |= StaleLinkMarker;
+        total += session->store->write(file, position, reinterpret_cast<uint8_t*>(&link), blockSize);
+        // Enable L2
+        link.L2 = newLink;
+        total += session->store->write(file, position, reinterpret_cast<uint8_t*>(&link), blockSize);
+        // Disable L1
+        link.L1 |= InvalidLinkMarker;
+        total += session->store->write(file, position, reinterpret_cast<uint8_t*>(&link), blockSize);
+        return (blockSize * 4) == total;
+    }
+    if (active2) { // L2 is active, switch to L1 (3rd)
+        // Write L1
+        link.L1 = newLink | InvalidLinkMarker;
+        auto total = session->store->write(file, position, reinterpret_cast<uint8_t*>(&link), blockSize);
+        // Stale L2
+        link.L2 |= StaleLinkMarker;
+        total += session->store->write(file, position, reinterpret_cast<uint8_t*>(&link), blockSize);
+        // Enable L1
+        link.L1 = newLink;
+        total += session->store->write(file, position, reinterpret_cast<uint8_t*>(&link), blockSize);
+        // Disable L2
+        link.L2 |= InvalidLinkMarker;
+        total += session->store->write(file, position, reinterpret_cast<uint8_t*>(&link), blockSize);
+        return (blockSize * 4) == total;
+    }
+
+    // Crash recovery states
+    if (stale1) { // L1 is 'stale', we were part-way through setting L2 link. Move back to L1:
+        mLOG("DB crash during link switch L1->L2")
+        // Write L1
+        link.L1 = newLink | InvalidLinkMarker;
+        auto total = session->store->write(file, position, reinterpret_cast<uint8_t*>(&link), blockSize);
+        // Enable L1
+        link.L1 = newLink;
+        total += session->store->write(file, position, reinterpret_cast<uint8_t*>(&link), blockSize);
+        // Disable L2
+        link.L2 |= InvalidLinkMarker;
+        total += session->store->write(file, position, reinterpret_cast<uint8_t*>(&link), blockSize);
+        return (blockSize * 4) == total;
+    }
+    if (stale2) { // L2 is 'stale', we were part-way through setting L1 link. Move to L2:
+        mLOG("DB crash during link switch L2->L1")
+        // Write L2
+        link.L2 = newLink | InvalidLinkMarker;
+        auto total = session->store->write(file, position, reinterpret_cast<uint8_t*>(&link), blockSize);
+        // Stale L1
+        link.L1 |= StaleLinkMarker;
+        total += session->store->write(file, position, reinterpret_cast<uint8_t*>(&link), blockSize);
+        // Enable L2
+        link.L2 = newLink;
+        total += session->store->write(file, position, reinterpret_cast<uint8_t*>(&link), blockSize);
+        // Disable L1
+        link.L1 |= InvalidLinkMarker;
+        total += session->store->write(file, position, reinterpret_cast<uint8_t*>(&link), blockSize);
+        return (blockSize * 4) == total;
+    }
+
+    // Invalid or empty link
+    {
+        // Write L1
+        link.L1 = newLink | InvalidLinkMarker;
+        link.L2 = InvalidLinkMarker;
+        auto total = session->store->write(file, position, reinterpret_cast<uint8_t*>(&link), blockSize);
+        // Enable L1
+        link.L1 = newLink;
+        total += session->store->write(file, position, reinterpret_cast<uint8_t*>(&link), blockSize);
+        return (blockSize * 2) == total;
+    }
+}
+
+/** Expand a file to place a new page at the end. This will also correct the alignment of the file if required
+ * @param session an active database session
+ * @param file file to extend
+ * @param pageSize size and alignment of pages in this file
+ * @param pageIndex on return, this will contain the new page pointer
+ * @returns <c>true</c> on success, <c>false</c> on error
+ */
+static bool tryAppendAlignedPage(const mdbSession_t* session, void* file, const int32_t pageSize, PagePointer_t* pageIndex) {
+    if (!null(pageIndex)) *pageIndex = InvalidLinkMarker;
+    if (null(session) || null(file) || pageSize < 1 || pageSize > 100 KILOBYTES) return false;
+
+    // Find last data page
+    let existingSize      = session->store->size(file);
+    let existingPageCount = existingSize / pageSize;
+    auto startPageByte = existingPageCount * pageSize;
+
+    // Write block for any missing bytes to alignment
+    if (existingSize > startPageByte) {
+        // File alignment is wrong. Add more data to align
+        startPageByte += pageSize;
+        let missingBytes = startPageByte - existingSize;
+        if (missingBytes > pageSize) {
+            mLOG("Alignment math is wrong!")
+            return false;
+        }
+
+        auto buffer = ALLOC(missingBytes);
+        let actual = session->store->write(file, existingSize, buffer, missingBytes);
+        FREE(&buffer);
+
+        if (actual != missingBytes) {
+            mLOG("Alignment failed!")
+            return false;
+        }
+        mLOG("Fixed file alignment")
+    }
+
+    // Write the new blank page
+    auto buffer = ALLOC(pageSize);
+    let actual = session->store->write(file, startPageByte, buffer, pageSize);
+    FREE(&buffer);
+    if (actual != pageSize) {
+        mLOG("Writing blank page failed")
+        return false;
+    }
+
+    if (!null(pageIndex)) *pageIndex = startPageByte / pageSize;
+    return true;
 }
 
 /** Read index page from storage. Checks size and CRC32.
@@ -780,6 +970,43 @@ static bool tryWakeDataFile(mdbSession_t* session) {
     return true;
 }
 
+/** Add a new index page to the index file, linked to a previous index page
+ * @param session an active database session
+ * @param indexPage on input, the last page found during search. On output, the new page
+ * @param followSlot the last follow slot at end of search (0..31)
+ * @returns <c>true</c> if new page is written correctly, <c>false</c> otherwise.
+ */
+static bool tryWriteNewIndexPage(mdbSession_t* session, PagePointer_t* indexPage, const int32_t followSlot) {
+    if (null(session) || null(indexPage)) return false;
+
+    // Add index page to file
+    PagePointer_t newPagePtr;
+    if (!tryAppendAlignedPage(session, session->indexFile, sizeof(mdbIndexPage_t), &newPagePtr)) {
+        mLOG("Failed to add index page")
+        return false;
+    }
+
+    // Write index page
+    auto newPageData = NEW(mdbIndexPage_t);
+    let ok = tryWriteIndexPage(session, newPageData, newPagePtr);
+    FREE(&newPageData)
+
+    if (!ok) {
+        mLOG("Failed to write new index page")
+        return false;
+    }
+
+    // Update old index page
+    let offset = offsetof(mdbIndexPage_t, Links) + (sizeof(mdbLinkPair_t) * followSlot);
+    if (!tryUpdateLinkPair(session, session->indexFile, *indexPage, sizeof(mdbIndexPage_t), static_cast<int32_t>(offset), newPagePtr)) {
+        mLOG("Failed to update links to document")
+        return false;
+    }
+
+    *indexPage = newPagePtr;
+    return true;
+}
+
 /** Internal to <c>writeDataToStorage()</c>
  *
  * @param session an active database session
@@ -896,15 +1123,13 @@ static bool writeDataToStorage(
 }
 
 /**
- * Internal to <c>tryAllocatePageBatchInternal()</c>
  * Try to allocate and initialise a number of data pages
  * @param session active DB session
- * @param pageBuffer allocated page memory
  * @param dataPagesRequired number of pages to allocate
- * @param firstDataPage first of the allocated pages, if any
+ * @param firstDataPage pointer to first of the allocated pages, if any
  * @return <c>true</c> if all pages were allocated, <c>false</c> otherwise.
  */
-static bool tryAllocatePageBatchInternal(mdbSession_t* session, mdbDataFirstPage_t* pageBuffer, const int32_t dataPagesRequired, PagePointer_t* firstDataPage) {
+static bool tryAllocatePageBatch(mdbSession_t* session, const int32_t dataPagesRequired, PagePointer_t* firstDataPage) {
     if (dataPagesRequired < 1 || dataPagesRequired > LinkPointerMask) return false;
     if (!null(firstDataPage)) *firstDataPage = InvalidLinkMarker;
 
@@ -915,69 +1140,17 @@ static bool tryAllocatePageBatchInternal(mdbSession_t* session, mdbDataFirstPage
     if (!tryWakeFreeList(session)) return false;
     if (!tryWakeDataFile(session)) return false;
 
-    // Build blank data file
-    pageBuffer->CRC32 = 0;
-    pageBuffer->LengthHeader = FirstPageMarker;
-    for (auto &byte : pageBuffer->Body) {
-        byte = 0;
-    }
-
-    // Find last data page
-    let existingSize      = session->store->size(session->dataFile);
-    let existingPageCount = existingSize / pageSize;
-    auto startPageByte = existingPageCount * pageSize;
-
-    // Write block for any missing bytes to alignment
-    if (existingSize > startPageByte) {
-        // File alignment is wrong. Add more data to align
-        // TODO: this can probably be generalised
-        startPageByte += pageSize;
-        let missingBytes = startPageByte - existingSize;
-        if (missingBytes > pageSize) {
-            mLOG("Alignment math is wrong!")
-            return false;
-        }
-        let actual = session->store->write(session->dataFile, existingSize, reinterpret_cast<const uint8_t*>(pageBuffer), missingBytes);
-        if (actual != missingBytes) {
-            mLOG("Alignment failed!")
-            return false;
-        }
-        mLOG("Fixed file alignment")
-    }
-
-    if (!null(firstDataPage)) *firstDataPage = startPageByte / pageSize;
-
     // Write the page multiple times (expands the storage file; does not need valid page data)
     for (int32_t i = 0; i < dataPagesRequired; ++i) {
-        let actual = session->store->write(session->dataFile, startPageByte, reinterpret_cast<const uint8_t*>(pageBuffer), pageSize);
-        if (actual != pageSize) {
+        PagePointer_t newPageIndex;
+        if (!tryAppendAlignedPage(session, session->dataFile, pageSize, &newPageIndex)) {
             mLOG("Failed to allocate all pages")
             return false;
         }
-        startPageByte += pageSize;
+        if (i == 0 && !null(firstDataPage)) *firstDataPage = newPageIndex;
     }
+
     return true;
-}
-
-/**
- * Try to allocate and initialise a number of data pages
- * @param session active DB session
- * @param dataPagesRequired number of pages to allocate
- * @param firstDataPage pointer to first of the allocated pages, if any
- * @return <c>true</c> if all pages were allocated, <c>false</c> otherwise.
- */
-static bool tryAllocatePageBatch(mdbSession_t* session, int32_t dataPagesRequired, PagePointer_t* firstDataPage) {
-
-    if (null(session)) return false;
-
-    auto pageBuffer = NEW(mdbDataFirstPage_t);
-    if (null(pageBuffer)) return false;
-
-    let result = tryAllocatePageBatchInternal(session, pageBuffer, dataPagesRequired, firstDataPage);
-
-    FREE(&pageBuffer)
-
-    return result;
 }
 
 /** Internal to <c>searchIndexForKey()</c>
@@ -1360,36 +1533,18 @@ static bool tryWriteNewFreePage(mdbSession_t* session, mdbFreePage_t* pageBuffer
     for (auto &slot : pageBuffer->Pages) {
         slot = InvalidLinkMarker;
     }
-    setFreePageCrc32(pageBuffer);
 
-    // Find last data page
-    let existingSize      = session->store->size(session->freeFile);
-    let existingPageCount = existingSize / pageSize;
-    auto startPageByte = existingPageCount * pageSize;
-
-    // Write block for any missing bytes to alignment
-    if (existingSize > startPageByte) {
-        // File alignment is wrong. Add more data to align
-        startPageByte += pageSize;
-        let missingBytes = startPageByte - existingSize;
-        if (missingBytes > pageSize) {
-            mLOG("Alignment math is wrong!")
-            return false;
-        }
-        let actual = session->store->write(session->freeFile, existingSize, reinterpret_cast<const uint8_t*>(pageBuffer), missingBytes);
-        if (actual != missingBytes) {
-            mLOG("Alignment failed!")
-            return false;
-        }
-        mLOG("Fixed file alignment")
+    PagePointer_t newPagePtr;
+    if (!tryAppendAlignedPage(session, session->freeFile, pageSize, &newPagePtr)) {
+        mLOG("Failed to allocate page")
+        return false;
     }
 
-    let newPagePtr = startPageByte / pageSize;
     if (!null(newPage)) *newPage = newPagePtr;
 
     // Write the page
     if (!tryWriteFreePage(session, pageBuffer, newPagePtr)) {
-        mLOG("Failed to allocate all pages")
+        mLOG("Failed to write free page")
         return false;
     }
     return true;
@@ -1538,7 +1693,7 @@ size_t mdb_read(const mdbSession_t* session, uint32_t key, size_t offset, char* 
  * @param size number of bytes to write into database
  * @returns <c>true</c> if the key is stored, <c>false</c> if not stored or if there is an error
  */
-bool mdb_overwrite(mdbSession_t* session, uint32_t key, const char* buffer, const int32_t size) {
+bool mdb_overwrite(mdbSession_t* session, const uint32_t key, const char* buffer, const int32_t size) {
     if (null(session) || null(buffer) || size <= 0) return false;
 
     // PLAN:
@@ -1600,7 +1755,6 @@ bool mdb_overwrite(mdbSession_t* session, uint32_t key, const char* buffer, cons
 
     let endDataPage = prevDataPagePtr;
     PagePointer_t indexPage = InvalidLinkMarker;
-    int32_t bTreeIndex = -1;
 
     int32_t indexSlot;
     PagePointer_t oldDataPage;
@@ -1609,7 +1763,7 @@ bool mdb_overwrite(mdbSession_t* session, uint32_t key, const char* buffer, cons
             // Write a new index page
             // Before calling, `indexPage` is the end of the search path,
             // and `indexSlot` is the link slot (currently invalid)
-            if (!tryWriteNewIndexPage(session, &indexPage, &indexSlot)) {
+            if (!tryWriteNewIndexPage(session, &indexPage, indexSlot)) {
                 mLOG("Failed to extend index")
                 return false;
             }
@@ -1622,14 +1776,16 @@ bool mdb_overwrite(mdbSession_t* session, uint32_t key, const char* buffer, cons
     // Note: If we crash between here and updating the index, we will leak data pages.
     //       We could use `StaleLinkMarker` in the free list to fix this.
 
+    // Update index
+    let offset = offsetof(mdbIndexPage_t, Links) + (sizeof(mdbLinkPair_t) * indexSlot);
+    if (!tryUpdateLinkPair(session, session->indexFile, indexPage, sizeof(mdbIndexPage_t), static_cast<int32_t>(offset), endDataPage)) {
+        mLOG("Failed to update links to document")
+        return false;
+    }
 
-    /*if (isValidPointer(/from existing index/)) {
-        // TODO: update index, remember to write cache AND storage
-    } else {
-        // TODO: add index, remember to write cache AND storage
-    }*/
+    // TODO: update cache if it exists
 
-    return false;
+    return true;
 }
 
 /** Write a document, adding to any existing data
