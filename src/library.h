@@ -69,7 +69,7 @@ bool mdb_exists(mdbSession_t* session, uint32_t key);
  * @param bufferSize maximum number of bytes to read
  * @returns number of bytes read, or <c>-1</c> on error or document not found.
  */
-size_t mdb_read(const mdbSession_t* session, uint32_t key, size_t offset, char* buffer, size_t bufferSize);
+int32_t mdb_read(const mdbSession_t* session, uint32_t key, size_t offset, char* buffer, size_t bufferSize);
 
 /** Write a document, deleting any existing data
  * @param session a valid MicroDb session (with Type name)

@@ -1747,15 +1747,27 @@ bool mdb_exists(mdbSession_t* session, const uint32_t key) {
  * @param bufferSize maximum number of bytes to read
  * @returns number of bytes read, or <c>-1</c> on error or document not found.
  */
-size_t mdb_read(const mdbSession_t* session, uint32_t key, size_t offset, char* buffer, size_t bufferSize) {
+int32_t mdb_read(const mdbSession_t* session, const uint32_t key, size_t offset, char* buffer, size_t bufferSize) {
+    if (null(session) || null(buffer) || bufferSize <= 0) return -1;
 
-    // PLAN:
-    // 1. Find in index
-    // 2. Search back in pages to find start, tracking page links (just real ones)
-    // 3. Find page at start of offset
-    // 4. read forward through list of pages into buffer
+    PagePointer_t indexPage;
+    int32_t indexSlot;
+    PagePointer_t dataPage;
 
-    return -1;
+    // Try to find the document head
+    if (!searchIndexForKey(session, key, false, &indexPage, &indexSlot, &dataPage)) {
+        mLOG("Not found")
+        return -1;
+    }
+
+    // Search back in pages to find start, tracking page links (just real ones)
+    // Find first page that starts at or before offset
+
+
+    int32_t bytesWritten = 0;
+    // Read forward through list of pages into the buffer
+
+    return bytesWritten;
 }
 
 /** Write a document, deleting any existing data
