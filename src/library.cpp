@@ -470,7 +470,7 @@ static bool tryAppendAlignedPage(const mdbSession_t* session, void* file, const 
             return false;
         }
 
-        auto buffer = ALLOC(missingBytes);
+        auto buffer = ALLOC(uint8_t, missingBytes);
         let actual = session->store->write(file, existingSize, buffer, missingBytes);
         FREE(&buffer);
 
@@ -482,7 +482,7 @@ static bool tryAppendAlignedPage(const mdbSession_t* session, void* file, const 
     }
 
     // Write the new blank page
-    auto buffer = ALLOC(pageSize);
+    auto buffer = ALLOC(uint8_t, pageSize);
     let actual = session->store->write(file, startPageByte, buffer, pageSize);
     FREE(&buffer);
     if (actual != pageSize) {
@@ -1716,6 +1716,130 @@ static bool tryWriteFreeListRange(mdbSession_t* session, const PagePointer_t fir
     return result;
 }
 
+/** Internal to <c>mdb_read()</c>
+ * Copy data from a document to a buffer.
+ * @param session active database session
+ * @param buffer buffer to write data into
+ * @param bufferSize size of buffer
+ * @param offset offset into document where copying should start
+ * @param pageBuffer allocated data for reading pages
+ * @param docEndPtr pointer to last page in document.
+ * @returns length of data copied. <c>0</c> on end-of-document, <c>-1</c> on error.
+ */
+static int32_t copyDocToBufferInternal(const mdbSession_t* session, uint8_t* buffer, size_t bufferSize, size_t offset, mdbDataLinkPage_t* pageBuffer, PagePointer_t docEndPtr) {
+    // The backward links are strong for crash safety, but weak when it comes to trying to read in sequence.
+    // Small sequences of pages are no problem, but for very large documents,
+    // we have a trade-off to make: either use lots of RAM to keep track of the page list,
+    // or limit RAM use and pay by traversing the list multiple times.
+    // This is optimised for documents under 512kb, so I'm taking a hybrid approach.
+    // We keep track of the last 11 pages and their length.
+    // If we don't cover `offset` with that, we start scanning again from the end,
+    // but with the last page we got to and it's offset as a stopping point.
+    // We can keep looping like that until we find the offset (checking BEFORE following link)
+
+    constexpr auto pageRefCount = 11;
+    PagePointer_t stopPage  = InvalidLinkMarker;
+    uint32_t stopPageOffset = 0;
+    uint32_t pages[pageRefCount]; // page pointers
+    uint8_t lengths[pageRefCount]; // page lengths
+    uint32_t startOffsets[pageRefCount]; // page offsets of the start of page
+    uint32_t endOffsets[pageRefCount]; // page offsets of the start of page
+    PagePointer_t pageCursor = docEndPtr;
+    int32_t bytesCopied = 0;
+
+    int16_t pageIdx; // index into `pages[]`
+
+    // Until we find a page for the offset
+    while (true) {
+        pageIdx = 0;
+
+        // Walk pages back, filling `pages[]`, until we find `stopPage` or the first page
+        while (true) {
+            if (!tryReadDataLinkPage(session, pageBuffer, pageCursor)) {
+                mLOG("Failed to read data page at %d", pageCursor)
+                return -1;
+            }
+
+            pages[pageIdx]   = pageCursor & LinkPointerMask;
+            lengths[pageIdx] = pageBuffer->LengthHeader & PageLengthMask;
+
+            if (!tryFollowLink(&pageBuffer->PreviousData, &pageCursor)) break; // end of page chain: found bottom of doc
+            if (pageCursor == stopPage) break; // found the desired end page
+
+            // If the page list is full, bump one off the list
+            // We could replace this with a proper circular buffer if needed
+            pageIdx++;
+            if (pageIdx >= pageRefCount) {
+                pageIdx--;
+                for (auto i = 0; i < pageRefCount - 1; i++) {
+                    pages[i] = pages[i+1];
+                    lengths[i] = lengths[i+1];
+                }
+            }
+        }
+
+        // Calculate page start and end offsets
+        // We are going from 'start-most' page to 'end-most'
+        startOffsets[pageIdx] = stopPageOffset;
+        endOffsets[pageIdx]   = startOffsets[pageIdx] + lengths[pageIdx];
+        for (auto i = pageIdx - 1; i >= 0; --i) {
+            startOffsets[i] += startOffsets[i + 1] + lengths[i + 1]; // offset of first byte
+            endOffsets[i]   = startOffsets[i] + lengths[i] - 1; // offset of last byte
+        }
+
+        // Try to find an index that bounds the requested offset
+        bool found = false;
+        for (auto i = pageIdx; i >= 0; --i) {
+            if (startOffsets[i] <= offset && endOffsets[i] >= offset) {
+                // This page contains at least one byte from offset
+                found   = true;
+                pageIdx = i; // walk 'forward' to starting page (used in read-out loop)
+                break;
+            }
+        }
+
+        if (found) break; // move on to read-out
+
+        // If we didn't find the offset, and we're at the end of the document,
+        // then we have run out of document.
+        if (!isValidPointer(pages[0]) || pages[0] == docEndPtr) {
+            return 0;
+        }
+
+        // Reset start conditions
+        stopPage       = pages[0];
+        stopPageOffset = endOffsets[0] + 1; // Offset of first byte of next page. TODO: check the logic here.
+        // Then loop again to read next batch of pages
+    }
+
+    // Read into buffer
+    for (auto i = pageIdx; i >= 0; --i) { // each page
+        if (bytesCopied >= bufferSize) break;
+
+        // copy bytes, skipping if any before offset
+        if (!tryReadDataLinkPage(session, pageBuffer, pages[i])) {
+            mLOG("Failed to read data page at %d", pages[i])
+            return -1;
+        }
+
+        bool anyCopied = false;
+        let pageLength = pageBuffer->LengthHeader & PageLengthMask;
+        for (auto j = 0; j < pageLength; ++j) {
+            if (j + startOffsets[i] < offset) continue;
+            buffer[bytesCopied++] = pageBuffer->Body[j];
+            anyCopied = true;
+        }
+
+        if (!anyCopied) {
+            mLOG("Unexpected empty page at %d", i)
+            break;
+        }
+        // End when all data copied
+    }
+
+    return bytesCopied;
+}
+
 #pragma endregion "Internal functions"
 
 #pragma region "Public functions"
@@ -1738,17 +1862,22 @@ bool mdb_exists(mdbSession_t* session, const uint32_t key) {
     return false;
 }
 
-
-/** Check index to see if the given key has data stored
+/** Try to read data from a document
  * @param session a valid MicroDb session (with Type name)
  * @param key a key to look up
  * @param offset offset into document data to start reading
  * @param buffer buffer to write document data into
  * @param bufferSize maximum number of bytes to read
  * @returns number of bytes read, or <c>-1</c> on error or document not found.
+ * @remark This may return less than <c>bufferSize</c> even if not at the end of the document.
+ *         Keep reading until bytes read are zero.
  */
-int32_t mdb_read(const mdbSession_t* session, const uint32_t key, size_t offset, char* buffer, size_t bufferSize) {
+int32_t mdb_read(mdbSession_t* session, const uint32_t key, size_t offset, char* buffer, const size_t bufferSize) {
     if (null(session) || null(buffer) || bufferSize <= 0) return -1;
+
+    tryWakeCache(session);
+    if (!tryWakeIndex(session)) return false;
+    if (!tryWakeDataFile(session)) return false;
 
     PagePointer_t indexPage;
     int32_t indexSlot;
@@ -1761,13 +1890,14 @@ int32_t mdb_read(const mdbSession_t* session, const uint32_t key, size_t offset,
     }
 
     // Search back in pages to find start, tracking page links (just real ones)
-    // Find first page that starts at or before offset
+    // Find first page, then walk back until offset
+    auto pageBuffer = NEW(mdbDataLinkPage_t);
 
+    let result = copyDocToBufferInternal(session, reinterpret_cast<uint8_t*>(buffer), bufferSize, offset, pageBuffer, dataPage);
 
-    int32_t bytesWritten = 0;
-    // Read forward through list of pages into the buffer
+    FREE(&pageBuffer);
 
-    return bytesWritten;
+    return result;
 }
 
 /** Write a document, deleting any existing data

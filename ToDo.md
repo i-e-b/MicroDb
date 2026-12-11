@@ -4,6 +4,7 @@
 - [ ] Scramble key values to better distribute in B-tree?
 - [ ] Try using hash-function to map across multiple B-trees?
 - [ ] Add 'stale' state to free list to prevent crash leaks
+- [ ] Remove all `while (true)` like loops, and put safety limits on them
 
 ## Major changes
 

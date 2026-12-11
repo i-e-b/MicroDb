@@ -61,15 +61,17 @@ void mdb_freeSession(mdbSession_t** session);
 bool mdb_exists(mdbSession_t* session, uint32_t key);
 
 
-/** Check index to see if the given key has data stored
+/** Try to read data from a document
  * @param session a valid MicroDb session (with Type name)
  * @param key a key to look up
  * @param offset offset into document data to start reading
  * @param buffer buffer to write document data into
  * @param bufferSize maximum number of bytes to read
  * @returns number of bytes read, or <c>-1</c> on error or document not found.
+ * @remark This may return less than <c>bufferSize</c> even if not at the end of the document.
+ *         Keep reading until bytes read are zero.
  */
-int32_t mdb_read(const mdbSession_t* session, uint32_t key, size_t offset, char* buffer, size_t bufferSize);
+int32_t mdb_read(mdbSession_t* session, uint32_t key, size_t offset, char* buffer, size_t bufferSize);
 
 /** Write a document, deleting any existing data
  * @param session a valid MicroDb session (with Type name)

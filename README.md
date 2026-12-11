@@ -9,13 +9,15 @@ This is **NOT** a full SQL relational database system; it values compact code ov
     - e.g. `TAGS:1234`
 - Library is **NOT** thread-safe, and should be called by only one thread at a time.
 - Data is not lost with crash or power-loss at any point
-- Data corruption can be detected, might be recoverable
+- Data corruption can be detected, **might** be recoverable
 - Interface only requires basic file/stream calls:
     - Open
     - Close
     - Read
     - Write
-- Stored data is a byte array (no columns or objects), optimised for data under 26 bytes
+    - Length 
+- Stored data is a byte array (no columns or objects), optimised for data under 60 bytes
+- Library is optimised for small code size and low RAM use (a few kB)
 - Cascading storage: index cache in PSRAM, store on SD Card
 
 ## Assumptions
