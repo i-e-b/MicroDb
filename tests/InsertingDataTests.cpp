@@ -126,9 +126,11 @@ TEST(InitialTests, Can_read_back_a_document) {
     testBytesWritten = testBytesRead = 0;
 
     char buffer[128];
-    auto actual = mdb_read(session, 0xDEADFACE, 0, buffer, sizeof(buffer));
-    GTEST_ASSERT_EQ(4, actual);
+    auto actual = mdb_read(session, 0xDEADFACE, 0, buffer, sizeof(buffer)-1);
+    GTEST_ASSERT_EQ(16, actual);
+    buffer[actual] = 0;
 
+    mLOG("Data recovered: '%s'", buffer)
     mLOG("\nRead doc bytes written: %d", testBytesWritten)
     mLOG("Read doc bytes read: %d\n", testBytesRead)
 
